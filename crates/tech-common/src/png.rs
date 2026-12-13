@@ -1,4 +1,8 @@
 //! 16×16 RGBA PNG encoder (uncompressed DEFLATE). No image crate.
+//!
+//! Chest faces are original PumpkinSlop pixel art in the *style* of Iron Chests
+//! (metal plates, rivets, dark frame, latch). They are not copies of the
+//! GPL-3.0 Iron Chests PNGs.
 
 /// Solid 16×16 PNG, RGB `color`, full alpha, darkened border.
 #[must_use]
@@ -6,38 +10,34 @@ pub fn solid_16(color: [u8; 3]) -> Vec<u8> {
     chest_16(color, false)
 }
 
-/// Chest-style 16×16: fill, dark frame, latch.
+/// Chest **front** 16×16 (lid, seam, plates, rivets, latch).
 #[must_use]
 pub fn chest_16(color: [u8; 3], crystal: bool) -> Vec<u8> {
-    let mut rgba = vec![0u8; 16 * 16 * 4];
-    for y in 0..16 {
-        for x in 0..16 {
-            let i = (y * 16 + x) * 4;
-            let border = x == 0 || y == 0 || x == 15 || y == 15;
-            let latch = (x == 7 || x == 8) && (y == 7 || y == 8 || y == 9);
-            let [mut r, mut g, mut b] = color;
-            let mut a = if crystal { 180 } else { 255 };
-            if border {
-                r /= 2;
-                g /= 2;
-                b /= 2;
-                a = 255;
-            } else if latch {
-                r = r.saturating_add(40);
-                g = g.saturating_add(40);
-                b = b.saturating_add(20);
-            } else if y == 6 {
-                r = r.saturating_sub(20);
-                g = g.saturating_sub(20);
-                b = b.saturating_sub(20);
-            }
-            rgba[i] = r;
-            rgba[i + 1] = g;
-            rgba[i + 2] = b;
-            rgba[i + 3] = a;
-        }
-    }
-    encode(16, 16, &rgba)
+    encode(16, 16, &chest_face(color, crystal, Face::Front))
+}
+
+/// Chest **side** 16×16: same plates and seam, no latch.
+#[must_use]
+pub fn chest_side_16(color: [u8; 3], crystal: bool) -> Vec<u8> {
+    encode(16, 16, &chest_face(color, crystal, Face::Side))
+}
+
+/// Chest **lid top** 16×16: plate with rivets.
+#[must_use]
+pub fn chest_top_16(color: [u8; 3], crystal: bool) -> Vec<u8> {
+    encode(16, 16, &chest_face(color, crystal, Face::Top))
+}
+
+/// Chest **underside** 16×16: darker plate, no rivets.
+#[must_use]
+pub fn chest_bottom_16(color: [u8; 3], crystal: bool) -> Vec<u8> {
+    encode(16, 16, &chest_face(color, crystal, Face::Bottom))
+}
+
+/// Upgrade item 16×16: mini chest in `to` metal, `from` band, chevron.
+#[must_use]
+pub fn upgrade_16(from: [u8; 3], to: [u8; 3]) -> Vec<u8> {
+    encode(16, 16, &upgrade_rgba(from, to))
 }
 
 /// Item 16×16: fill with a plus-shaped glyph.
@@ -69,6 +69,162 @@ pub fn item_16(color: [u8; 3]) -> Vec<u8> {
         }
     }
     encode(16, 16, &rgba)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Face {
+    Front,
+    Side,
+    Top,
+    Bottom,
+}
+
+struct Swatch {
+    fill: [u8; 3],
+    dark: [u8; 3],
+    light: [u8; 3],
+    frame: [u8; 3],
+    rivet: [u8; 3],
+    latch: [u8; 3],
+    latch_hi: [u8; 3],
+    seam: [u8; 3],
+    alpha: u8,
+}
+
+fn mul(c: [u8; 3], n: i32) -> [u8; 3] {
+    [
+        ((i32::from(c[0]) * n / 256).clamp(0, 255) as u8),
+        ((i32::from(c[1]) * n / 256).clamp(0, 255) as u8),
+        ((i32::from(c[2]) * n / 256).clamp(0, 255) as u8),
+    ]
+}
+
+fn add(c: [u8; 3], d: i32) -> [u8; 3] {
+    [
+        (i32::from(c[0]) + d).clamp(0, 255) as u8,
+        (i32::from(c[1]) + d).clamp(0, 255) as u8,
+        (i32::from(c[2]) + d).clamp(0, 255) as u8,
+    ]
+}
+
+fn swatch(color: [u8; 3], crystal: bool) -> Swatch {
+    Swatch {
+        fill: color,
+        dark: mul(color, 140),
+        light: add(color, 36),
+        frame: mul(color, 90),
+        rivet: mul(color, 70),
+        latch: mul(color, 60),
+        latch_hi: add(mul(color, 110), 28),
+        seam: mul(color, 80),
+        alpha: if crystal { 168 } else { 255 },
+    }
+}
+
+fn put(buf: &mut [u8], x: i32, y: i32, rgb: [u8; 3], a: u8) {
+    if !(0..16).contains(&x) || !(0..16).contains(&y) {
+        return;
+    }
+    let i = (y as usize * 16 + x as usize) * 4;
+    buf[i] = rgb[0];
+    buf[i + 1] = rgb[1];
+    buf[i + 2] = rgb[2];
+    buf[i + 3] = a;
+}
+
+fn fill(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32, rgb: [u8; 3], a: u8) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            put(buf, x, y, rgb, a);
+        }
+    }
+}
+
+fn rivet(buf: &mut [u8], x: i32, y: i32, s: &Swatch) {
+    put(buf, x, y, s.light, 255);
+    put(buf, x + 1, y, s.rivet, 255);
+    put(buf, x, y + 1, s.rivet, 255);
+}
+
+fn chest_face(color: [u8; 3], crystal: bool, face: Face) -> [u8; 16 * 16 * 4] {
+    let s = swatch(color, crystal);
+    let mut buf = [0u8; 16 * 16 * 4];
+    let a = s.alpha;
+    match face {
+        Face::Top | Face::Bottom => {
+            let body = if face == Face::Bottom {
+                mul(s.fill, 120)
+            } else {
+                s.fill
+            };
+            fill(&mut buf, 0, 0, 16, 16, s.frame, 255);
+            fill(&mut buf, 1, 1, 15, 15, body, a);
+            fill(&mut buf, 1, 1, 15, 2, s.light, a);
+            fill(&mut buf, 1, 1, 2, 15, s.light, a);
+            fill(&mut buf, 14, 1, 15, 15, s.dark, a);
+            fill(&mut buf, 1, 14, 15, 15, s.dark, a);
+            if face == Face::Top {
+                for (x, y) in [(2, 2), (13, 2), (2, 13), (13, 13)] {
+                    rivet(&mut buf, x, y, &s);
+                }
+            }
+        }
+        Face::Front | Face::Side => {
+            fill(&mut buf, 0, 0, 16, 16, s.frame, 255);
+            fill(&mut buf, 1, 1, 15, 6, add(s.fill, 18), a);
+            fill(&mut buf, 1, 1, 15, 2, s.light, a);
+            fill(&mut buf, 1, 1, 2, 6, s.light, a);
+            fill(&mut buf, 14, 1, 15, 6, s.dark, a);
+            fill(&mut buf, 2, 3, 14, 4, s.dark, a);
+            rivet(&mut buf, 2, 2, &s);
+            rivet(&mut buf, 12, 2, &s);
+            fill(&mut buf, 1, 5, 15, 7, s.seam, 255);
+            fill(&mut buf, 1, 6, 15, 7, s.light, a);
+            fill(&mut buf, 1, 7, 15, 15, s.fill, a);
+            fill(&mut buf, 1, 7, 2, 15, s.light, a);
+            fill(&mut buf, 14, 7, 15, 15, s.dark, a);
+            fill(&mut buf, 1, 14, 15, 15, s.frame, 255);
+            fill(&mut buf, 2, 10, 14, 11, s.dark, a);
+            rivet(&mut buf, 2, 8, &s);
+            rivet(&mut buf, 12, 8, &s);
+            rivet(&mut buf, 2, 12, &s);
+            rivet(&mut buf, 12, 12, &s);
+            if face == Face::Front {
+                fill(&mut buf, 7, 4, 9, 9, s.latch, 255);
+                put(&mut buf, 7, 4, s.latch_hi, 255);
+                put(&mut buf, 8, 4, s.latch_hi, 255);
+                put(&mut buf, 7, 5, s.latch_hi, 255);
+                put(&mut buf, 8, 8, s.frame, 255);
+                put(&mut buf, 7, 8, s.frame, 255);
+            }
+        }
+    }
+    buf
+}
+
+fn upgrade_rgba(from: [u8; 3], to: [u8; 3]) -> [u8; 16 * 16 * 4] {
+    let s = swatch(to, false);
+    let src = swatch(from, false);
+    let mut buf = [0u8; 16 * 16 * 4];
+    fill(&mut buf, 0, 0, 16, 16, [0, 0, 0], 0);
+    // from-tier chip
+    fill(&mut buf, 1, 12, 5, 15, src.frame, 255);
+    fill(&mut buf, 2, 13, 4, 14, src.fill, 255);
+    // to-tier mini chest
+    fill(&mut buf, 3, 2, 13, 12, s.frame, 255);
+    fill(&mut buf, 4, 3, 12, 6, add(s.fill, 18), 255);
+    fill(&mut buf, 4, 6, 12, 7, s.seam, 255);
+    fill(&mut buf, 4, 7, 12, 11, s.fill, 255);
+    rivet(&mut buf, 4, 3, &s);
+    rivet(&mut buf, 10, 3, &s);
+    fill(&mut buf, 7, 5, 9, 8, s.latch, 255);
+    put(&mut buf, 7, 5, s.latch_hi, 255);
+    put(&mut buf, 8, 5, s.latch_hi, 255);
+    // chevron >
+    for (x, y) in [(12, 7), (13, 8), (12, 9), (13, 7), (13, 9)] {
+        put(&mut buf, x, y, s.light, 255);
+    }
+    buf
 }
 
 /// Pipe body 16×16: opaque fill, dark rim, inner lip, lit left/top.
@@ -221,5 +377,75 @@ mod tests {
         assert_ne!(corner, fill, "rim darker than body");
         let p = pipe_16([0xE0, 0x40, 0x38]);
         assert_eq!(&p[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn chest_front_has_latch_and_frame() {
+        let pix = chest_face([0xA8, 0xB0, 0xB8], false, Face::Front);
+        let px = |x: usize, y: usize| {
+            let i = (y * 16 + x) * 4;
+            [pix[i], pix[i + 1], pix[i + 2], pix[i + 3]]
+        };
+        assert_eq!(px(0, 0)[3], 255, "frame opaque");
+        let latch = px(7, 5);
+        let body = px(4, 9);
+        assert_ne!(&latch[..3], &body[..3], "latch contrasts body");
+        let side = chest_face([0xA8, 0xB0, 0xB8], false, Face::Side);
+        let si = (5 * 16 + 7) * 4;
+        assert_ne!(
+            [side[si], side[si + 1], side[si + 2]],
+            [latch[0], latch[1], latch[2]],
+            "side has no latch"
+        );
+    }
+
+    #[test]
+    fn crystal_fill_is_translucent_frame_opaque() {
+        let pix = chest_face([0xC8, 0xF0, 0xF8], true, Face::Front);
+        let fill_a = pix[(9 * 16 + 4) * 4 + 3];
+        let frame_a = pix[3];
+        assert!(fill_a < 255 && fill_a > 0);
+        assert_eq!(frame_a, 255);
+    }
+
+    #[test]
+    fn upgrade_has_transparent_corners() {
+        let pix = upgrade_rgba([0x6B, 0x4A, 0x2A], [0xA8, 0xB0, 0xB8]);
+        assert_eq!(pix[3], 0);
+        assert_eq!(pix[(15 * 16 + 15) * 4 + 3], 0);
+        assert_eq!(pix[(4 * 16 + 6) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn dump_chest_previews() {
+        let Ok(dir) = std::env::var("CURSOR_ARTIFACTS") else {
+            return;
+        };
+        let tiers: &[(&str, [u8; 3], bool)] = &[
+            ("copper_chest", [0xC4, 0x7A, 0x3A], false),
+            ("iron_chest", [0xA8, 0xB0, 0xB8], false),
+            ("gold_chest", [0xE8, 0xC4, 0x3A], false),
+            ("diamond_chest", [0x4A, 0xE0, 0xE8], false),
+            ("crystal_chest", [0xC8, 0xF0, 0xF8], true),
+            ("obsidian_chest", [0x2A, 0x1A, 0x3A], false),
+        ];
+        for (name, color, crystal) in tiers {
+            std::fs::write(format!("{dir}/{name}.png"), chest_16(*color, *crystal)).unwrap();
+            std::fs::write(
+                format!("{dir}/{name}_top.png"),
+                chest_top_16(*color, *crystal),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            format!("{dir}/wood_iron_upgrade.png"),
+            upgrade_16([0x6B, 0x4A, 0x2A], [0xA8, 0xB0, 0xB8]),
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{dir}/gold_diamond_upgrade.png"),
+            upgrade_16([0xE8, 0xC4, 0x3A], [0x4A, 0xE0, 0xE8]),
+        )
+        .unwrap();
     }
 }

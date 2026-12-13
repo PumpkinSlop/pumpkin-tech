@@ -25,7 +25,7 @@ Item, fluid, and energy pipes. Wrench a face: disabled → connected → extract
 
 - **Item** — vanilla containers + Iron Chests (`ironchests.inv.*`). Connected sides insert; wrench Extract on the source.
 - **Fluid** — cauldrons only (`water_cauldron` / `lava_cauldron` / empty `cauldron`). Leader holds a 4-bucket tank.
-- **Energy** — `modkit-energy` IPC. Wrench Extract toward a buffer (Stirling Dynamo) and Insert toward a receiver (JOS Controller). Connected is not enough (avoids probing every stone neighbour).
+- **Energy** — `modkit-energy` IPC. Wrench Extract toward a buffer (Stirling Dynamo). Connected and Insert sides push into receivers (JOS Controller). Air neighbours are skipped.
 
 Networks are BFS-cached; only the leader pipe (min position) transfers each tick. `/pipez kit` (op 2).
 

@@ -40,8 +40,8 @@ own a buffer on the pipe block.
 
 - Stirling Dynamo (`pumpkin_dynamics`) already **pushes** into neighbouring receivers.
 - Jack O'Storage Controller **receives** (`max_insert = capacity`).
-- Pipes are for **distance**: wrench a side to Extract on the dynamo (or any buffer) and Insert on
-  the Controller. Connected-only sides do not probe energy (cheap tick).
+- Pipes are for **distance**: wrench a side to Extract on the dynamo (or any buffer). Connected and
+  Insert sides push into receivers (Jack O'Storage Controller). Air neighbours are skipped.
 
 Deploy `modkit-energy.wasm` next to `pipes.wasm`. Iron Chests do not need it.
 

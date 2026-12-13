@@ -41,7 +41,7 @@ use tech_common::ipc::{
 use tech_common::pf;
 use tech_common::pipe::{
     self, ITEMS, NBT_FIELD, Network, PipeKind, PipeNode, SideMode, apply_upgrade, index_of,
-    rebuild, side_name,
+    rebuild, salvage_fluid, settle_tanks, side_name,
 };
 use tech_common::pos::PosKey;
 use tech_common::stack::{self, Stack};
@@ -418,12 +418,19 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockBreakEvent>) {
         let Ok(ev) = event.get() else { return };
         let key = key_of(&ev.target_world, ev.block_pos);
+        if let Some(kind) =
+            kind_at(&ev.target_world, ev.block_pos).or_else(|| PipeKind::parse(&ev.block))
+        {
+            restore(&ev.target_world, ev.block_pos, &key, kind);
+        }
         let removed = STATE.with(|s| s.borrow_mut().pipes.remove(&key));
         if let Some(node) = removed {
-            mark_dirty();
-            if ev.should_drop {
-                drop_upgrades(&ev.target_world, ev.block_pos, &node).await;
-            }
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                salvage_fluid(&mut st.pipes, &key, &node);
+                st.dirty = true;
+            });
+            drop_upgrades(&ev.target_world, ev.block_pos, &node).await;
         }
     }
 }
@@ -684,8 +691,11 @@ fn rebuild_if_dirty() {
         if !st.dirty {
             return;
         }
-        st.networks = rebuild(&st.pipes);
-        st.index = index_of(&st.networks);
+        let old = std::mem::take(&mut st.networks);
+        let new = rebuild(&st.pipes);
+        settle_tanks(&mut st.pipes, &old, &new);
+        st.index = index_of(&new);
+        st.networks = new;
         st.dirty = false;
     });
 }
@@ -770,15 +780,6 @@ fn node_allows(key: &PosKey, item: &str) -> bool {
 
 fn item_rate(key: &PosKey) -> u8 {
     STATE.with(|s| s.borrow().pipes.get(key).map_or(1, PipeNode::item_rate))
-}
-
-fn side_mode(pipe: &PosKey, side: usize) -> SideMode {
-    STATE.with(|s| {
-        s.borrow()
-            .pipes
-            .get(pipe)
-            .map_or(SideMode::Connected, |n| n.modes[side % 6])
-    })
 }
 
 async fn tick_items(
@@ -1027,7 +1028,7 @@ async fn tick_fluids(
         s.borrow()
             .pipes
             .get(leader)
-            .map_or(250, PipeNode::fluid_rate)
+            .map_or(fluid::WATER_LEVEL_MB, PipeNode::fluid_rate)
     });
     for ex in extracts {
         let at = bp(&ex.neighbor);
@@ -1117,9 +1118,6 @@ async fn tick_energy(world: &World, extracts: &[pipe::Endpoint], inserts: &[pipe
                 break;
             }
             if ins.neighbor == ex.neighbor {
-                continue;
-            }
-            if side_mode(&ins.pipe, ins.side) != SideMode::Insert {
                 continue;
             }
             let to = bp(&ins.neighbor);

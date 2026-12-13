@@ -197,10 +197,10 @@ impl PipeNode {
         if self.energy > 0 { base * 4 } else { base }
     }
 
-    /// Fluid mB per extract per tick (1000 = one cauldron fill).
+    /// Fluid mB per extract per tick (one water-cauldron level at speed 0).
     #[must_use]
     pub fn fluid_rate(&self) -> i64 {
-        250i64 << self.speed.min(3)
+        crate::fluid::WATER_LEVEL_MB << self.speed.min(3)
     }
 }
 
@@ -332,6 +332,128 @@ pub fn rebuild(nodes: &HashMap<PosKey, PipeNode>) -> Vec<Network> {
         });
     }
     out
+}
+
+/// Move `node`'s tank onto a remaining same-kind neighbour (break-leader).
+pub fn salvage_fluid(nodes: &mut HashMap<PosKey, PipeNode>, removed: &PosKey, node: &PipeNode) {
+    if node.kind != PipeKind::Fluid || node.fluid_mb <= 0 {
+        return;
+    }
+    for side in 0..6 {
+        let npos = removed.neighbour(side);
+        let Some(other) = nodes.get_mut(&npos) else {
+            continue;
+        };
+        if other.kind != PipeKind::Fluid {
+            continue;
+        }
+        let same = other
+            .fluid_id
+            .as_ref()
+            .is_none_or(|id| node.fluid_id.as_ref() == Some(id));
+        if !same {
+            continue;
+        }
+        if other.fluid_id.is_none() {
+            other.fluid_id = node.fluid_id.clone();
+        }
+        other.fluid_mb = (other.fluid_mb + node.fluid_mb).min(crate::fluid::PIPE_TANK_MB);
+        return;
+    }
+}
+
+/// Rehome fluid tanks after a rebuild: carry into the new leader, split
+/// proportionally when a network splits.
+pub fn settle_tanks(nodes: &mut HashMap<PosKey, PipeNode>, old: &[Network], new: &[Network]) {
+    let tanks: HashMap<PosKey, (Option<String>, i64)> = nodes
+        .iter()
+        .filter(|(_, n)| n.kind == PipeKind::Fluid)
+        .map(|(k, n)| (k.clone(), (n.fluid_id.clone(), n.fluid_mb)))
+        .collect();
+    for n in nodes.values_mut() {
+        if n.kind == PipeKind::Fluid {
+            n.fluid_id = None;
+            n.fluid_mb = 0;
+        }
+    }
+    let new_index = index_of(new);
+    let mut assigned: HashSet<usize> = HashSet::new();
+    for old_net in old.iter().filter(|n| n.kind == PipeKind::Fluid) {
+        let mut id: Option<String> = None;
+        let mut total = 0i64;
+        for p in &old_net.pipes {
+            if let Some((fid, mb)) = tanks.get(p)
+                && *mb > 0
+            {
+                if id.is_none() {
+                    id = fid.clone();
+                }
+                if fid == &id {
+                    total += mb;
+                }
+            }
+        }
+        let mut parts: HashMap<usize, usize> = HashMap::new();
+        for p in &old_net.pipes {
+            if let Some(&i) = new_index.get(p) {
+                *parts.entry(i).or_insert(0) += 1;
+            }
+        }
+        if parts.is_empty() || total <= 0 {
+            continue;
+        }
+        let pipes_total: usize = parts.values().sum();
+        let mut ids: Vec<usize> = parts.keys().copied().collect();
+        ids.sort_unstable();
+        let mut leftover = total;
+        for (k, i) in ids.iter().copied().enumerate() {
+            assigned.insert(i);
+            let count = parts[&i];
+            let share = if k + 1 == ids.len() {
+                leftover
+            } else {
+                total * count as i64 / pipes_total as i64
+            };
+            leftover -= share;
+            put_leader_tank(nodes, new, i, id.clone(), share);
+        }
+    }
+    for (i, net) in new.iter().enumerate() {
+        if net.kind != PipeKind::Fluid || assigned.contains(&i) {
+            continue;
+        }
+        let mut id = None;
+        let mut mb = 0i64;
+        for p in &net.pipes {
+            if let Some((fid, amt)) = tanks.get(p)
+                && *amt > 0
+            {
+                id = fid.clone();
+                mb += amt;
+            }
+        }
+        put_leader_tank(nodes, new, i, id, mb);
+    }
+}
+
+fn put_leader_tank(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    nets: &[Network],
+    i: usize,
+    id: Option<String>,
+    mb: i64,
+) {
+    let mb = mb.clamp(0, crate::fluid::PIPE_TANK_MB);
+    let Some(leader) = nets.get(i).and_then(|n| n.pipes.first()) else {
+        return;
+    };
+    let Some(node) = nodes.get_mut(leader) else {
+        return;
+    };
+    if mb > 0 {
+        node.fluid_id = id;
+        node.fluid_mb = mb;
+    }
 }
 
 /// Map of pipe pos → network index.
@@ -615,5 +737,60 @@ mod tests {
         assert_eq!(n.fluid_room(), crate::fluid::PIPE_TANK_MB);
         n.fluid_mb = 1000;
         assert_eq!(n.fluid_room(), crate::fluid::PIPE_TANK_MB - 1000);
+    }
+
+    #[test]
+    fn settle_moves_tank_to_new_leader() {
+        let a = PosKey::new("w", 1, 0, 0);
+        let b = PosKey::new("w", 0, 0, 0);
+        let mut nodes = HashMap::new();
+        let mut na = PipeNode::new(PipeKind::Fluid);
+        na.fluid_id = Some(crate::fluid::WATER.into());
+        na.fluid_mb = 1000;
+        nodes.insert(a.clone(), na);
+        let old = rebuild(&nodes);
+        assert!(old[0].is_leader(&a));
+        nodes.insert(b.clone(), PipeNode::new(PipeKind::Fluid));
+        let new = rebuild(&nodes);
+        assert!(new[0].is_leader(&b));
+        settle_tanks(&mut nodes, &old, &new);
+        assert_eq!(nodes[&b].fluid_mb, 1000);
+        assert_eq!(nodes[&a].fluid_mb, 0);
+    }
+
+    #[test]
+    fn settle_splits_tank_when_network_splits() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let b = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        let mut na = PipeNode::new(PipeKind::Fluid);
+        na.fluid_id = Some(crate::fluid::WATER.into());
+        na.fluid_mb = 1000;
+        nodes.insert(a.clone(), na);
+        nodes.insert(b.clone(), PipeNode::new(PipeKind::Fluid));
+        let old = rebuild(&nodes);
+        assert_eq!(old.len(), 1);
+        nodes.get_mut(&a).unwrap().modes[5] = SideMode::Disabled;
+        let new = rebuild(&nodes);
+        assert_eq!(new.len(), 2);
+        settle_tanks(&mut nodes, &old, &new);
+        let total = nodes[&a].fluid_mb + nodes[&b].fluid_mb;
+        assert_eq!(total, 1000);
+        assert!(nodes[&a].fluid_mb > 0 && nodes[&b].fluid_mb > 0);
+    }
+
+    #[test]
+    fn salvage_moves_tank_off_broken_leader() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let b = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        let mut na = PipeNode::new(PipeKind::Fluid);
+        na.fluid_id = Some(crate::fluid::WATER.into());
+        na.fluid_mb = 900;
+        nodes.insert(a.clone(), na);
+        nodes.insert(b.clone(), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&a).unwrap();
+        salvage_fluid(&mut nodes, &a, &taken);
+        assert_eq!(nodes[&b].fluid_mb, 900);
     }
 }

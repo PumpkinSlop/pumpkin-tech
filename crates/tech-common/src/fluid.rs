@@ -6,13 +6,15 @@ pub const WATER: &str = "minecraft:water";
 pub const LAVA: &str = "minecraft:lava";
 /// One bucket / full cauldron, in millibuckets.
 pub const BUCKET_MB: i64 = 1000;
+/// One water-cauldron level (⅓ bucket). Inserts/extracts use whole levels only.
+pub const WATER_LEVEL_MB: i64 = BUCKET_MB / 3;
 /// Small in-pipe tank (4 buckets). The network leader holds this.
 pub const PIPE_TANK_MB: i64 = BUCKET_MB * 4;
 
 fn water_mb(level: i32) -> i64 {
     match level.clamp(1, 3) {
         3 => BUCKET_MB,
-        n => i64::from(n) * (BUCKET_MB / 3),
+        n => i64::from(n) * WATER_LEVEL_MB,
     }
 }
 
@@ -52,23 +54,32 @@ pub fn insert_cauldron(
             if mb >= BUCKET_MB {
                 Some(("minecraft:water_cauldron", 3, BUCKET_MB))
             } else {
-                let add = (mb / (BUCKET_MB / 3)).clamp(1, 2) as i32;
-                Some((
-                    "minecraft:water_cauldron",
-                    add,
-                    i64::from(add) * (BUCKET_MB / 3),
-                ))
+                let add = (mb / WATER_LEVEL_MB) as i32;
+                if add < 1 {
+                    None
+                } else {
+                    let add = add.min(2);
+                    Some((
+                        "minecraft:water_cauldron",
+                        add,
+                        i64::from(add) * WATER_LEVEL_MB,
+                    ))
+                }
             }
         }
         ("cauldron", LAVA) if mb >= BUCKET_MB => Some(("minecraft:lava_cauldron", 0, BUCKET_MB)),
         ("water_cauldron", WATER) if level < 3 => {
             let room = 3 - level;
-            let add = (mb / (BUCKET_MB / 3)).clamp(1, i64::from(room)) as i32;
-            Some((
-                "minecraft:water_cauldron",
-                level + add,
-                i64::from(add) * (BUCKET_MB / 3),
-            ))
+            let add = (mb / WATER_LEVEL_MB).min(i64::from(room)) as i32;
+            if add < 1 {
+                None
+            } else {
+                Some((
+                    "minecraft:water_cauldron",
+                    level + add,
+                    i64::from(add) * WATER_LEVEL_MB,
+                ))
+            }
         }
         _ => None,
     }
@@ -95,9 +106,17 @@ pub fn extract_cauldron(
             if take >= have {
                 Some(("minecraft:cauldron", 0, have))
             } else {
-                let steps = (take / (BUCKET_MB / 3)).clamp(1, i64::from(level) - 1) as i32;
-                let used = i64::from(steps) * (BUCKET_MB / 3);
-                Some(("minecraft:water_cauldron", level - steps, used))
+                let steps = (take / WATER_LEVEL_MB).min(i64::from(level) - 1);
+                if steps < 1 {
+                    None
+                } else {
+                    let steps = steps as i32;
+                    Some((
+                        "minecraft:water_cauldron",
+                        level - steps,
+                        i64::from(steps) * WATER_LEVEL_MB,
+                    ))
+                }
             }
         }
         _ => None,
@@ -129,5 +148,17 @@ mod tests {
         let (b, _, used) = insert_cauldron("cauldron", 0, LAVA, 1000).unwrap();
         assert_eq!(b, "minecraft:lava_cauldron");
         assert_eq!(used, 1000);
+    }
+
+    #[test]
+    fn insert_does_not_create_fluid() {
+        assert!(
+            insert_cauldron("cauldron", 0, WATER, 100).is_none(),
+            "100 mB is less than one level"
+        );
+        let (_, level, used) = insert_cauldron("cauldron", 0, WATER, 333).unwrap();
+        assert_eq!(level, 1);
+        assert_eq!(used, WATER_LEVEL_MB);
+        assert!(insert_cauldron("water_cauldron", 2, WATER, 100).is_none());
     }
 }

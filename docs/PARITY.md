@@ -52,7 +52,7 @@ Platform notes:
 | Speed upgrade | `pipez:speed_upgrade` | done | 0..=3, rate `1<<n` |
 | Stack upgrade | `pipez:stack_upgrade` | done | Item pipes: ×64 |
 | Energy upgrade | `pipez:energy_upgrade` | done | Energy pipes: ×4 PF |
-| Default insert on connected inventories | item pipes | partial | Connected inserts into vanilla / Iron Chests; energy needs explicit Insert (cheap tick) |
+| Default insert on connected inventories | item / energy | done | Connected inserts into inventories / PF buffers; air is skipped |
 | Rendered pipe items in transit | — | **blocked-by-platform** | No display-entity helper wired |
 | Fluid machines | cauldrons only | **blocked-by-platform** (FL1) | 4-bucket leader tank; water levels via `resolve-block-state` |
 | Energy through pipes | `modkit-energy` extract/insert | done | Dynamo push into neighbours already works without pipes; pipes move PF over distance |

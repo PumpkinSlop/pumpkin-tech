@@ -44,7 +44,7 @@ use tech_common::pf;
 use tech_common::pipe::{
     self, ITEMS, NBT_FIELD, Network, PendingFluid, PipeKind, PipeNode, RedstoneMode, SideMode,
     apply_upgrade, home_extracted_fluid, index_of, network_fluid_id, rebuild, reserve_insert_fluid,
-    salvage_fluid, settle_pending, settle_tanks, side_name,
+    salvage_fluid, settle_pending, settle_tanks, side_name, tank_extract_filter,
 };
 use tech_common::pos::PosKey;
 use tech_common::redstone;
@@ -1209,7 +1209,9 @@ async fn tick_fluids(
         if world.get_block_state(at).is_air {
             continue;
         }
-        let filter = STATE.with(|s| network_fluid_id(&s.borrow().pipes, leader));
+        let Some(filter) = STATE.with(|s| tank_extract_filter(&s.borrow().pipes, leader)) else {
+            continue;
+        };
         let room = filter
             .as_deref()
             .map_or_else(|| leader_room(leader), |fid| leader_room_for(leader, fid));
@@ -1220,7 +1222,15 @@ async fn tick_fluids(
         let Ok(sim) = tanks::extract_at(&uuid, at, filter.as_deref(), want, true).await else {
             continue;
         };
-        let take = sim.amount.min(want);
+        // Leader can vanish during the simulate await: skip the commit extract
+        // instead of pulling with a None filter into a gone network.
+        let Some(filter) = STATE.with(|s| tank_extract_filter(&s.borrow().pipes, leader)) else {
+            continue;
+        };
+        let room = filter
+            .as_deref()
+            .map_or_else(|| leader_room(leader), |fid| leader_room_for(leader, fid));
+        let take = sim.amount.min(want).min(room);
         if take <= 0 || !node_allows(&ex.pipe, &sim.fluid) {
             continue;
         }

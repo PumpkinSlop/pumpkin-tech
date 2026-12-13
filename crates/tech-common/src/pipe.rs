@@ -403,9 +403,8 @@ pub fn rebuild(nodes: &HashMap<PosKey, PipeNode>) -> Vec<Network> {
 }
 
 /// Spread mb of fid over pipes (in order), filling each compatible pipe up to
-/// PIPE_TANK_MB first. Only when every compatible pipe is full does the rest
-/// overflow onto the first compatible pipe. Returns mB that found no
-/// compatible pipe.
+/// [`crate::fluid::PIPE_TANK_MB`]. Never exceeds the cap. Returns mB that
+/// found no compatible room (caller reverses into the source or holds pending).
 fn spread_fluid(
     nodes: &mut HashMap<PosKey, PipeNode>,
     pipes: &[PosKey],
@@ -416,7 +415,6 @@ fn spread_fluid(
         n.kind == PipeKind::Fluid && n.fluid_id.as_deref().is_none_or(|id| id == fid)
     };
     let mut left = mb.max(0);
-    let mut first: Option<PosKey> = None;
     for k in pipes {
         if left == 0 {
             break;
@@ -427,9 +425,6 @@ fn spread_fluid(
         if !compatible(node) {
             continue;
         }
-        if first.is_none() {
-            first = Some(k.clone());
-        }
         let put = node.fluid_room().min(left);
         if put > 0 {
             if node.fluid_id.is_none() {
@@ -438,13 +433,6 @@ fn spread_fluid(
             node.fluid_mb += put;
             left -= put;
         }
-    }
-    if left > 0
-        && let Some(k) = first
-        && let Some(node) = nodes.get_mut(&k)
-    {
-        node.fluid_mb += left;
-        left = 0;
     }
     left
 }
@@ -474,9 +462,9 @@ fn connected_neighbours(
 /// Move the broken pipe's tank into the network(s) it was connected to.
 /// Only neighbours joined through enabled sides on both ends count, and the
 /// fluid is spread over the whole connected network without exceeding the
-/// 4000 mB cap unless every pipe is full. Fluid goes to pending when connected
-/// pipes exist but none can take it (other fluid). It is dropped only when the
-/// broken pipe was the last pipe of its network.
+/// 4000 mB cap. Fluid goes to pending when connected pipes exist but none can
+/// take it (other fluid or full). It is dropped only when the broken pipe was
+/// the last pipe of its network.
 pub fn salvage_fluid(
     nodes: &mut HashMap<PosKey, PipeNode>,
     removed: &PosKey,
@@ -571,10 +559,9 @@ pub fn network_fluid_id(nodes: &HashMap<PosKey, PipeNode>, preferred: &PosKey) -
 }
 
 /// Place extracted fluid into the network connected to preferred (preferred
-/// first), spread over compatible pipes without exceeding the 4000 mB cap
-/// unless every compatible pipe is full. Never leaves that network and never
-/// mixes fluids. Returns mB that could not be stored (caller must reverse the
-/// extract or hold it as pending).
+/// first), spread over compatible pipes without exceeding the 4000 mB cap.
+/// Never leaves that network and never mixes fluids. Returns mB that could not
+/// be stored (caller must reverse the extract or hold it as pending).
 #[must_use]
 pub fn home_extracted_fluid(
     nodes: &mut HashMap<PosKey, PipeNode>,
@@ -679,6 +666,50 @@ pub fn settle_pending(
         }
     }
     pending.retain(|p| p.mb > 0);
+}
+
+/// Tank extract filter. `None` = skip (leader gone). `Some(filter)` is the IPC
+/// fluid filter (`None` = any). Empty tanks on a live leader use `Some(None)`.
+#[must_use]
+pub fn tank_extract_filter(
+    nodes: &HashMap<PosKey, PipeNode>,
+    leader: &PosKey,
+) -> Option<Option<String>> {
+    if !nodes.contains_key(leader) {
+        return None;
+    }
+    Some(network_fluid_id(nodes, leader))
+}
+
+/// Home `got` mB after an extract IPC, then apply how much the source took
+/// back (`reverse_accepted`). Remainder is held on `pending` (same policy as
+/// the plugin: in-memory, retried by [`settle_pending`] next tick).
+#[must_use]
+pub fn account_extract(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    pending: &mut Vec<PendingFluid>,
+    leader: &PosKey,
+    fid: &str,
+    got: i64,
+    reverse_accepted: i64,
+) -> i64 {
+    if got <= 0 {
+        return 0;
+    }
+    let leftover = home_extracted_fluid(nodes, leader, fid, got);
+    let rest = leftover.saturating_sub(reverse_accepted.max(0));
+    if rest > 0 {
+        let mut members = connected_fluid_pipes(nodes, leader);
+        if members.is_empty() {
+            members.push(leader.clone());
+        }
+        pending.push(PendingFluid {
+            members,
+            fluid: fid.to_string(),
+            mb: rest,
+        });
+    }
+    rest
 }
 
 /// Rehome fluid tanks after a rebuild: carry into the new leader, split
@@ -1176,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn salvage_keeps_overflow_above_cap() {
+    fn salvage_holds_when_only_neighbour_is_at_cap() {
         let a = PosKey::new("w", 0, 0, 0);
         let b = PosKey::new("w", 1, 0, 0);
         let mut nodes = HashMap::new();
@@ -1189,9 +1220,11 @@ mod tests {
         nodes.insert(a.clone(), na);
         nodes.insert(b.clone(), nb);
         let taken = nodes.remove(&a).unwrap();
-        salvage_fluid(&mut nodes, &a, &taken, &mut Vec::new());
-        // spread: b was full and is the only pipe, so overflow is allowed
-        assert_eq!(nodes[&b].fluid_mb, crate::fluid::PIPE_TANK_MB + 1500);
+        let mut pending = Vec::new();
+        salvage_fluid(&mut nodes, &a, &taken, &mut pending);
+        assert_eq!(nodes[&b].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].mb, 1500);
     }
 
     fn water_pipe(mb: i64) -> PipeNode {
@@ -1570,7 +1603,7 @@ mod tests {
     }
 
     #[test]
-    fn home_spreads_and_overflows_only_when_all_full() {
+    fn home_spreads_then_leftover_when_at_cap() {
         let mut nodes = HashMap::new();
         nodes.insert(xs(0), water_pipe(crate::fluid::PIPE_TANK_MB - 500));
         nodes.insert(xs(1), PipeNode::new(PipeKind::Fluid));
@@ -1578,10 +1611,109 @@ mod tests {
         assert_eq!(left, 0);
         assert_eq!(nodes[&xs(0)].fluid_mb, crate::fluid::PIPE_TANK_MB);
         assert_eq!(nodes[&xs(1)].fluid_mb, 1000);
-        // both full now-ish: fill rest, then overflow onto first
         let left = home_extracted_fluid(&mut nodes, &xs(0), crate::fluid::WATER, 3000 + 700);
-        assert_eq!(left, 0);
+        assert_eq!(left, 700, "never exceed 4000 mB per pipe");
         assert_eq!(nodes[&xs(1)].fluid_mb, crate::fluid::PIPE_TANK_MB);
-        assert_eq!(nodes[&xs(0)].fluid_mb, crate::fluid::PIPE_TANK_MB + 700);
+        assert_eq!(nodes[&xs(0)].fluid_mb, crate::fluid::PIPE_TANK_MB);
+    }
+
+    #[test]
+    fn tank_extract_filter_skips_when_leader_gone() {
+        let leader = xs(0);
+        let other = xs(1);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), PipeNode::new(PipeKind::Fluid));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        assert_eq!(tank_extract_filter(&nodes, &leader), Some(None));
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
+        assert_eq!(
+            tank_extract_filter(&nodes, &leader),
+            None,
+            "gone leader must skip, not extract with a None filter"
+        );
+    }
+
+    #[test]
+    fn tick_extract_across_simulated_await() {
+        // Simulate: budget on live leader, IPC await (leader breaks), then either
+        // skip the commit or home an already-committed pull.
+        let leader = xs(0);
+        let other = xs(1);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), PipeNode::new(PipeKind::Fluid));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        let room = nodes[&leader].fluid_room();
+        assert_eq!(room, crate::fluid::PIPE_TANK_MB);
+        assert!(tank_extract_filter(&nodes, &leader).is_some());
+
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
+        assert!(
+            tank_extract_filter(&nodes, &leader).is_none(),
+            "after await: skip commit extract"
+        );
+
+        // In-flight extract already committed 500 mB from the tank.
+        let mut pending = Vec::new();
+        let rest = account_extract(
+            &mut nodes,
+            &mut pending,
+            &leader,
+            crate::fluid::WATER,
+            500,
+            0,
+        );
+        assert_eq!(rest, 0);
+        assert_eq!(nodes[&other].fluid_mb, 500);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn partial_reverse_into_full_tank_holds_remainder() {
+        let leader = xs(0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(crate::fluid::PIPE_TANK_MB));
+        let mut pending = Vec::new();
+        // 500 extracted, network full, source tank accepted 200
+        let rest = account_extract(
+            &mut nodes,
+            &mut pending,
+            &leader,
+            crate::fluid::WATER,
+            500,
+            200,
+        );
+        assert_eq!(rest, 300);
+        assert_eq!(nodes[&leader].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(pending[0].mb, 300);
+        settle_pending(&mut nodes, &mut pending, &leader);
+        assert_eq!(pending[0].mb, 300, "still no room; held for next tick");
+    }
+
+    #[test]
+    fn partial_reverse_into_cauldron_holds_remainder() {
+        let leftover = 1000;
+        let (_, rest) = crate::fluid::reverse_into_cauldron(
+            "minecraft:water_cauldron",
+            2,
+            crate::fluid::WATER,
+            leftover,
+        );
+        assert_eq!(rest, leftover - crate::fluid::WATER_LEVEL_MB);
+        let leader = xs(0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(crate::fluid::PIPE_TANK_MB));
+        let mut pending = Vec::new();
+        let held = account_extract(
+            &mut nodes,
+            &mut pending,
+            &leader,
+            crate::fluid::WATER,
+            leftover,
+            leftover - rest,
+        );
+        assert_eq!(held, rest);
+        assert_eq!(pending[0].mb, rest);
     }
 }

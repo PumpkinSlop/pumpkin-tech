@@ -17,7 +17,7 @@ pub const NBT_FIELD: &str = "PipeData";
 pub enum PipeKind {
     /// Item pipes.
     Item,
-    /// Fluid pipes (cauldrons).
+    /// Fluid pipes (cauldrons + `modkit-core` tanks).
     Fluid,
     /// Energy (PF) pipes.
     Energy,
@@ -133,6 +133,70 @@ impl SideMode {
     }
 }
 
+/// Pipez redstone control for extracting pipes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RedstoneMode {
+    /// Always extract.
+    Ignore,
+    /// Extract only when **not** powered (Pipez default).
+    #[default]
+    OffWhenPowered,
+    /// Extract only when powered.
+    OnWhenPowered,
+}
+
+impl RedstoneMode {
+    /// Cycle Ignore → Off when powered → On when powered.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Ignore => Self::OffWhenPowered,
+            Self::OffWhenPowered => Self::OnWhenPowered,
+            Self::OnWhenPowered => Self::Ignore,
+        }
+    }
+
+    /// Stable token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::OffWhenPowered => "off_when_powered",
+            Self::OnWhenPowered => "on_when_powered",
+        }
+    }
+
+    /// GUI label.
+    #[must_use]
+    pub const fn display(self) -> &'static str {
+        match self {
+            Self::Ignore => "Redstone: Ignore",
+            Self::OffWhenPowered => "Redstone: Off when powered",
+            Self::OnWhenPowered => "Redstone: On when powered",
+        }
+    }
+
+    /// Parse [`Self::as_str`]; unknown / empty → Off when powered.
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "ignore" => Self::Ignore,
+            "on_when_powered" | "on" => Self::OnWhenPowered,
+            _ => Self::OffWhenPowered,
+        }
+    }
+
+    /// Whether this extracting pipe may pull this tick.
+    #[must_use]
+    pub const fn allows_extract(self, powered: bool) -> bool {
+        match self {
+            Self::Ignore => true,
+            Self::OffWhenPowered => !powered,
+            Self::OnWhenPowered => powered,
+        }
+    }
+}
+
 /// One pipe's configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipeNode {
@@ -154,6 +218,9 @@ pub struct PipeNode {
     pub fluid_id: Option<String>,
     /// Millibuckets in [`Self::fluid_id`].
     pub fluid_mb: i64,
+    /// Redstone control (extract sides).
+    #[serde(default)]
+    pub redstone: RedstoneMode,
 }
 
 impl PipeNode {
@@ -170,6 +237,7 @@ impl PipeNode {
             energy: 0,
             fluid_id: None,
             fluid_mb: 0,
+            redstone: RedstoneMode::OffWhenPowered,
         }
     }
 
@@ -334,33 +402,314 @@ pub fn rebuild(nodes: &HashMap<PosKey, PipeNode>) -> Vec<Network> {
     out
 }
 
-/// Move `node`'s tank onto a remaining same-kind neighbour (break-leader).
-pub fn salvage_fluid(nodes: &mut HashMap<PosKey, PipeNode>, removed: &PosKey, node: &PipeNode) {
+/// Spread mb of fid over pipes (in order), filling each compatible pipe up to
+/// [`crate::fluid::PIPE_TANK_MB`]. Never exceeds the cap. Returns mB that
+/// found no compatible room (caller reverses into the source or holds pending).
+fn spread_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    pipes: &[PosKey],
+    fid: &str,
+    mb: i64,
+) -> i64 {
+    let compatible = |n: &PipeNode| {
+        n.kind == PipeKind::Fluid && n.fluid_id.as_deref().is_none_or(|id| id == fid)
+    };
+    let mut left = mb.max(0);
+    for k in pipes {
+        if left == 0 {
+            break;
+        }
+        let Some(node) = nodes.get_mut(k) else {
+            continue;
+        };
+        if !compatible(node) {
+            continue;
+        }
+        let put = node.fluid_room().min(left);
+        if put > 0 {
+            if node.fluid_id.is_none() {
+                node.fluid_id = Some(fid.to_string());
+            }
+            node.fluid_mb += put;
+            left -= put;
+        }
+    }
+    left
+}
+
+/// Fluid pipes connected to removed across an enabled side of removed and an
+/// enabled facing side of the neighbour (removed is no longer in nodes).
+fn connected_neighbours(
+    nodes: &HashMap<PosKey, PipeNode>,
+    removed: &PosKey,
+    node: &PipeNode,
+) -> Vec<PosKey> {
+    let mut out = Vec::new();
+    for (side, mode) in node.modes.iter().enumerate() {
+        if !mode.connects() {
+            continue;
+        }
+        let npos = removed.neighbour(side);
+        if nodes.get(&npos).is_some_and(|n| {
+            n.kind == PipeKind::Fluid && n.modes[PosKey::opposite(side)].connects()
+        }) {
+            out.push(npos);
+        }
+    }
+    out
+}
+
+/// Move the broken pipe's tank into the network(s) it was connected to.
+/// Only neighbours joined through enabled sides on both ends count, and the
+/// fluid is spread over the whole connected network without exceeding the
+/// 4000 mB cap. Fluid goes to pending when connected pipes exist but none can
+/// take it (other fluid or full). It is dropped only when the broken pipe was
+/// the last pipe of its network.
+pub fn salvage_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    removed: &PosKey,
+    node: &PipeNode,
+    pending: &mut Vec<PendingFluid>,
+) {
     if node.kind != PipeKind::Fluid || node.fluid_mb <= 0 {
         return;
     }
-    for side in 0..6 {
-        let npos = removed.neighbour(side);
-        let Some(other) = nodes.get_mut(&npos) else {
-            continue;
-        };
-        if other.kind != PipeKind::Fluid {
-            continue;
-        }
-        let same = other
-            .fluid_id
-            .as_ref()
-            .is_none_or(|id| node.fluid_id.as_ref() == Some(id));
-        if !same {
-            continue;
-        }
-        if other.fluid_id.is_none() {
-            other.fluid_id = node.fluid_id.clone();
-        }
-        // May exceed PIPE_TANK_MB; draining inserts pull it back down.
-        other.fluid_mb += node.fluid_mb;
+    let Some(fid) = node.fluid_id.clone() else {
+        return;
+    };
+    let seeds = connected_neighbours(nodes, removed, node);
+    if seeds.is_empty() {
         return;
     }
+    let mut members: Vec<PosKey> = Vec::new();
+    let mut seen: HashSet<PosKey> = HashSet::new();
+    for s in &seeds {
+        for k in connected_fluid_pipes(nodes, s) {
+            if seen.insert(k.clone()) {
+                members.push(k);
+            }
+        }
+    }
+    let left = spread_fluid(nodes, &members, &fid, node.fluid_mb);
+    if left > 0 {
+        pending.push(PendingFluid {
+            members,
+            fluid: fid,
+            mb: left,
+        });
+    }
+}
+
+/// Fluid pipes in the network connected to origin, breadth-first (origin and its
+/// neighbours first). If origin is no longer a fluid pipe (its leader was broken)
+/// the search starts from every adjacent fluid pipe that was connected to it, so
+/// fluid never homes into an unrelated network.
+#[must_use]
+pub fn connected_fluid_pipes(nodes: &HashMap<PosKey, PipeNode>, origin: &PosKey) -> Vec<PosKey> {
+    let is_fluid = |k: &PosKey| nodes.get(k).is_some_and(|n| n.kind == PipeKind::Fluid);
+    let mut seeds: Vec<PosKey> = Vec::new();
+    if is_fluid(origin) {
+        seeds.push(origin.clone());
+    } else {
+        for side in 0..6 {
+            let npos = origin.neighbour(side);
+            if nodes.get(&npos).is_some_and(|n| {
+                n.kind == PipeKind::Fluid && n.modes[PosKey::opposite(side)].connects()
+            }) {
+                seeds.push(npos);
+            }
+        }
+    }
+    let mut seen: HashSet<PosKey> = seeds.iter().cloned().collect();
+    let mut order = seeds.clone();
+    let mut q: VecDeque<PosKey> = seeds.into();
+    while let Some(cur) = q.pop_front() {
+        let Some(node) = nodes.get(&cur) else {
+            continue;
+        };
+        for (side, mode) in node.modes.iter().enumerate() {
+            if !mode.connects() {
+                continue;
+            }
+            let npos = cur.neighbour(side);
+            let Some(other) = nodes.get(&npos) else {
+                continue;
+            };
+            if other.kind != PipeKind::Fluid || !other.modes[PosKey::opposite(side)].connects() {
+                continue;
+            }
+            if seen.insert(npos.clone()) {
+                order.push(npos.clone());
+                q.push_back(npos);
+            }
+        }
+    }
+    order
+}
+
+/// Fluid id stored in the network connected to preferred.
+#[must_use]
+pub fn network_fluid_id(nodes: &HashMap<PosKey, PipeNode>, preferred: &PosKey) -> Option<String> {
+    for k in connected_fluid_pipes(nodes, preferred) {
+        if let Some(id) = nodes.get(&k).and_then(|n| n.fluid_id.clone()) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Place extracted fluid into the network connected to preferred (preferred
+/// first), spread over compatible pipes without exceeding the 4000 mB cap.
+/// Never leaves that network and never mixes fluids. Returns mB that could not
+/// be stored (caller must reverse the extract or hold it as pending).
+#[must_use]
+pub fn home_extracted_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    preferred: &PosKey,
+    fid: &str,
+    amount: i64,
+) -> i64 {
+    if amount <= 0 {
+        return 0;
+    }
+    let pipes = connected_fluid_pipes(nodes, preferred);
+    spread_fluid(nodes, &pipes, fid, amount)
+}
+
+/// Take amount mB of fid off preferred, then the rest of its network. Returns
+/// how much was reserved. Call before an insert IPC; refund unused mB with
+/// home_extracted_fluid.
+#[must_use]
+pub fn reserve_insert_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    preferred: &PosKey,
+    fid: &str,
+    amount: i64,
+) -> i64 {
+    if amount <= 0 {
+        return 0;
+    }
+    let mut got = 0i64;
+    for k in connected_fluid_pipes(nodes, preferred) {
+        if got >= amount {
+            break;
+        }
+        let Some(node) = nodes.get_mut(&k) else {
+            continue;
+        };
+        if node.fluid_id.as_deref() != Some(fid) {
+            continue;
+        }
+        let take = (amount - got).min(node.fluid_mb);
+        node.fluid_mb -= take;
+        if node.fluid_mb == 0 {
+            node.fluid_id = None;
+        }
+        got += take;
+    }
+    got
+}
+
+/// Fluid that no pipe or source could take (kept in memory only). Retried by
+/// settle_pending once a pipe of the same network ticks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFluid {
+    /// Member pipes of the network that owns the fluid, as of when it was held.
+    /// The entry matches a ticking network that contains any member still
+    /// present. Kept even when every member is gone, so a pipe placed back at a
+    /// member position can claim it.
+    pub members: Vec<PosKey>,
+    /// Fluid id.
+    pub fluid: String,
+    /// Millibuckets held.
+    pub mb: i64,
+}
+
+fn is_fluid_pipe(nodes: &HashMap<PosKey, PipeNode>, k: &PosKey) -> bool {
+    nodes.get(k).is_some_and(|n| n.kind == PipeKind::Fluid)
+}
+
+/// Retry holding buffers that belong to the network of current: an entry
+/// matches when any of its member pipes is in that network. Members that no
+/// longer exist are pruned, but if none remain the recorded members are kept so
+/// the entry can still match later. What cannot be homed stays in pending.
+pub fn settle_pending(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    pending: &mut Vec<PendingFluid>,
+    current: &PosKey,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let net = connected_fluid_pipes(nodes, current);
+    if net.is_empty() {
+        return;
+    }
+    for p in pending.iter_mut() {
+        let alive: Vec<PosKey> = p
+            .members
+            .iter()
+            .filter(|m| is_fluid_pipe(nodes, m))
+            .cloned()
+            .collect();
+        if !alive.is_empty() {
+            p.members = alive;
+        }
+        if p.members.iter().any(|m| net.contains(m)) {
+            let target = p
+                .members
+                .iter()
+                .find(|m| net.contains(m) && is_fluid_pipe(nodes, m))
+                .cloned()
+                .unwrap_or_else(|| current.clone());
+            p.mb = home_extracted_fluid(nodes, &target, &p.fluid, p.mb);
+        }
+    }
+    pending.retain(|p| p.mb > 0);
+}
+
+/// Tank extract filter. `None` = skip (leader gone). `Some(filter)` is the IPC
+/// fluid filter (`None` = any). Empty tanks on a live leader use `Some(None)`.
+#[must_use]
+pub fn tank_extract_filter(
+    nodes: &HashMap<PosKey, PipeNode>,
+    leader: &PosKey,
+) -> Option<Option<String>> {
+    if !nodes.contains_key(leader) {
+        return None;
+    }
+    Some(network_fluid_id(nodes, leader))
+}
+
+/// Home `got` mB after an extract IPC, then apply how much the source took
+/// back (`reverse_accepted`). Remainder is held on `pending` (same policy as
+/// the plugin: in-memory, retried by [`settle_pending`] next tick).
+#[must_use]
+pub fn account_extract(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    pending: &mut Vec<PendingFluid>,
+    leader: &PosKey,
+    fid: &str,
+    got: i64,
+    reverse_accepted: i64,
+) -> i64 {
+    if got <= 0 {
+        return 0;
+    }
+    let leftover = home_extracted_fluid(nodes, leader, fid, got);
+    let rest = leftover.saturating_sub(reverse_accepted.max(0));
+    if rest > 0 {
+        let mut members = connected_fluid_pipes(nodes, leader);
+        if members.is_empty() {
+            members.push(leader.clone());
+        }
+        pending.push(PendingFluid {
+            members,
+            fluid: fid.to_string(),
+            mb: rest,
+        });
+    }
+    rest
 }
 
 /// Rehome fluid tanks after a rebuild: carry into the new leader, split
@@ -736,6 +1085,28 @@ mod tests {
     }
 
     #[test]
+    fn redstone_mode_default_is_off_when_powered() {
+        let n = PipeNode::new(PipeKind::Item);
+        assert_eq!(n.redstone, RedstoneMode::OffWhenPowered);
+        assert!(RedstoneMode::Ignore.allows_extract(true));
+        assert!(RedstoneMode::Ignore.allows_extract(false));
+        assert!(!RedstoneMode::OffWhenPowered.allows_extract(true));
+        assert!(RedstoneMode::OffWhenPowered.allows_extract(false));
+        assert!(RedstoneMode::OnWhenPowered.allows_extract(true));
+        assert!(!RedstoneMode::OnWhenPowered.allows_extract(false));
+        assert_eq!(RedstoneMode::parse(""), RedstoneMode::OffWhenPowered);
+        assert_eq!(
+            RedstoneMode::parse("ignore").next(),
+            RedstoneMode::OffWhenPowered
+        );
+        assert_eq!(
+            RedstoneMode::OffWhenPowered.next(),
+            RedstoneMode::OnWhenPowered
+        );
+        assert_eq!(RedstoneMode::OnWhenPowered.next(), RedstoneMode::Ignore);
+    }
+
+    #[test]
     fn rates_scale_with_upgrades() {
         let mut n = PipeNode::new(PipeKind::Item);
         assert_eq!(n.item_rate(), 1);
@@ -831,12 +1202,12 @@ mod tests {
         nodes.insert(a.clone(), na);
         nodes.insert(b.clone(), PipeNode::new(PipeKind::Fluid));
         let taken = nodes.remove(&a).unwrap();
-        salvage_fluid(&mut nodes, &a, &taken);
+        salvage_fluid(&mut nodes, &a, &taken, &mut Vec::new());
         assert_eq!(nodes[&b].fluid_mb, 900);
     }
 
     #[test]
-    fn salvage_keeps_overflow_above_cap() {
+    fn salvage_holds_when_only_neighbour_is_at_cap() {
         let a = PosKey::new("w", 0, 0, 0);
         let b = PosKey::new("w", 1, 0, 0);
         let mut nodes = HashMap::new();
@@ -849,8 +1220,11 @@ mod tests {
         nodes.insert(a.clone(), na);
         nodes.insert(b.clone(), nb);
         let taken = nodes.remove(&a).unwrap();
-        salvage_fluid(&mut nodes, &a, &taken);
-        assert_eq!(nodes[&b].fluid_mb, crate::fluid::PIPE_TANK_MB + 1500);
+        let mut pending = Vec::new();
+        salvage_fluid(&mut nodes, &a, &taken, &mut pending);
+        assert_eq!(nodes[&b].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].mb, 1500);
     }
 
     fn water_pipe(mb: i64) -> PipeNode {
@@ -890,5 +1264,456 @@ mod tests {
         settle_tanks(&mut nodes, &old, &new);
         let total: i64 = nodes.values().map(|n| n.fluid_mb).sum();
         assert_eq!(total, crate::fluid::PIPE_TANK_MB * 2);
+    }
+
+    fn pipe_mb(nodes: &HashMap<PosKey, PipeNode>) -> i64 {
+        nodes.values().map(|n| n.fluid_mb).sum()
+    }
+
+    #[test]
+    fn home_extracted_when_leader_vanishes_goes_to_neighbour() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(other.clone(), water_pipe(900));
+        let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 500);
+        assert_eq!(leftover, 0);
+        assert_eq!(nodes[&other].fluid_mb, 1400);
+        assert_eq!(pipe_mb(&nodes), 1400);
+    }
+
+    #[test]
+    fn home_extracted_onto_present_leader() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), PipeNode::new(PipeKind::Fluid));
+        let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 250);
+        assert_eq!(leftover, 0);
+        assert_eq!(nodes[&leader].fluid_mb, 250);
+        assert_eq!(
+            nodes[&leader].fluid_id.as_deref(),
+            Some(crate::fluid::WATER)
+        );
+    }
+
+    #[test]
+    fn home_extracted_leftover_when_no_pipes_remain() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let leftover = home_extracted_fluid(&mut HashMap::new(), &leader, crate::fluid::WATER, 500);
+        assert_eq!(leftover, 500);
+    }
+
+    #[test]
+    fn home_extracted_leftover_when_remaining_pipe_has_other_fluid() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        let mut lava = PipeNode::new(PipeKind::Fluid);
+        lava.fluid_id = Some(crate::fluid::LAVA.into());
+        lava.fluid_mb = 100;
+        nodes.insert(other, lava);
+        let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 500);
+        assert_eq!(leftover, 500);
+    }
+
+    #[test]
+    fn reserve_then_leader_vanishes_successful_insert_does_not_dup() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(1000));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        let reserved = reserve_insert_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
+        assert_eq!(reserved, 400);
+        assert_eq!(nodes[&leader].fluid_mb, 600);
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
+        assert_eq!(nodes[&other].fluid_mb, 600);
+        assert_eq!(pipe_mb(&nodes), 600);
+    }
+
+    #[test]
+    fn reserve_then_leader_vanishes_failed_insert_refunds() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(1000));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        let reserved = reserve_insert_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
+        let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, reserved);
+        assert_eq!(leftover, 0);
+        assert_eq!(nodes[&other].fluid_mb, 1000);
+        assert_eq!(pipe_mb(&nodes), 1000);
+    }
+
+    #[test]
+    fn reserve_after_leader_vanished_takes_from_salvage_target() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(1000));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
+        let reserved = reserve_insert_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
+        assert_eq!(reserved, 400);
+        assert_eq!(nodes[&other].fluid_mb, 600);
+        assert_eq!(
+            network_fluid_id(&nodes, &leader).as_deref(),
+            Some(crate::fluid::WATER)
+        );
+    }
+
+    fn fluid_line(xs: &[i32]) -> HashMap<PosKey, PipeNode> {
+        xs.iter()
+            .map(|x| (PosKey::new("w", *x, 0, 0), PipeNode::new(PipeKind::Fluid)))
+            .collect()
+    }
+
+    #[test]
+    fn reserve_never_takes_from_another_network() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let b = PosKey::new("w", 50, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(a.clone(), water_pipe(100));
+        nodes.insert(b.clone(), water_pipe(2000));
+        let got = reserve_insert_fluid(&mut nodes, &a, crate::fluid::WATER, 333);
+        assert_eq!(got, 100, "only this network's fluid can be reserved");
+        assert_eq!(nodes[&b].fluid_mb, 2000);
+        assert_eq!(network_fluid_id(&nodes, &a), None);
+        assert_eq!(
+            network_fluid_id(&nodes, &b).as_deref(),
+            Some(crate::fluid::WATER)
+        );
+    }
+
+    #[test]
+    fn home_with_leader_gone_stays_in_its_network() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let near = PosKey::new("w", 1, 0, 0);
+        let far = PosKey::new("w", 50, 0, 0);
+        let mut nodes = fluid_line(&[1, 2]);
+        nodes.insert(far.clone(), water_pipe(2000));
+        let left = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 500);
+        assert_eq!(left, 0);
+        assert_eq!(nodes[&near].fluid_mb, 500);
+        assert_eq!(nodes[&far].fluid_mb, 2000);
+    }
+
+    #[test]
+    fn home_with_no_network_left_returns_everything() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let far = PosKey::new("w", 50, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(far.clone(), water_pipe(10));
+        let left = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 500);
+        assert_eq!(left, 500, "unrelated network must not absorb it");
+        assert_eq!(nodes[&far].fluid_mb, 10);
+    }
+
+    #[test]
+    fn home_never_mixes_fluids_inside_a_network() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let mut nodes = fluid_line(&[0, 1]);
+        for n in nodes.values_mut() {
+            n.fluid_id = Some(crate::fluid::LAVA.into());
+            n.fluid_mb = 100;
+        }
+        let left = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 300);
+        assert_eq!(left, 300);
+        assert_eq!(pipe_mb(&nodes), 200);
+    }
+
+    #[test]
+    fn disabled_side_is_not_a_connected_network() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let mut nodes = fluid_line(&[1]);
+        // pipe at x=1 has its west side (towards the vanished leader) disabled
+        nodes.get_mut(&PosKey::new("w", 1, 0, 0)).unwrap().modes[4] = SideMode::Disabled;
+        let left = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 300);
+        assert_eq!(left, 300);
+    }
+
+    #[test]
+    fn refund_with_no_room_is_held_then_retried() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        let mut lava = PipeNode::new(PipeKind::Fluid);
+        lava.fluid_id = Some(crate::fluid::LAVA.into());
+        lava.fluid_mb = 50;
+        nodes.insert(other.clone(), lava);
+        let rest = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
+        assert_eq!(rest, 400);
+        // members recorded as hold_fluid does for a vanished leader
+        let mut pending = vec![PendingFluid {
+            members: connected_fluid_pipes(&nodes, &leader),
+            fluid: crate::fluid::WATER.into(),
+            mb: rest,
+        }];
+        settle_pending(&mut nodes, &mut pending, &other);
+        assert_eq!(pending[0].mb, 400, "still no compatible pipe");
+        // lava drains, the pipe is empty, the held water fits again
+        nodes.get_mut(&other).unwrap().fluid_mb = 0;
+        nodes.get_mut(&other).unwrap().fluid_id = None;
+        settle_pending(&mut nodes, &mut pending, &other);
+        assert!(pending.is_empty());
+        assert_eq!(nodes[&other].fluid_mb, 400);
+    }
+
+    #[test]
+    fn pending_is_not_released_into_unrelated_network() {
+        let anchor = PosKey::new("w", 0, 0, 0);
+        let far = PosKey::new("w", 50, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(far.clone(), PipeNode::new(PipeKind::Fluid));
+        let mut pending = vec![PendingFluid {
+            members: vec![anchor.clone()],
+            fluid: crate::fluid::WATER.into(),
+            mb: 300,
+        }];
+        settle_pending(&mut nodes, &mut pending, &far);
+        assert_eq!(pending[0].mb, 300);
+        assert_eq!(nodes[&far].fluid_mb, 0);
+    }
+
+    fn xs(x: i32) -> PosKey {
+        PosKey::new("w", x, 0, 0)
+    }
+
+    #[test]
+    fn pending_matches_distant_member_after_anchor_and_neighbours_gone() {
+        let mut nodes = HashMap::new();
+        for x in 0..5 {
+            nodes.insert(xs(x), PipeNode::new(PipeKind::Fluid));
+        }
+        let members = connected_fluid_pipes(&nodes, &xs(0));
+        assert_eq!(members.len(), 5);
+        let mut pending = vec![PendingFluid {
+            members,
+            fluid: crate::fluid::WATER.into(),
+            mb: 300,
+        }];
+        // anchor 0 and its only neighbour 1 are broken; 2..4 remain
+        for x in 0..2 {
+            nodes.remove(&xs(x));
+        }
+        settle_pending(&mut nodes, &mut pending, &xs(4));
+        assert!(pending.is_empty(), "distant member must still match");
+        assert_eq!(pipe_mb(&nodes), 300);
+        assert_eq!(nodes[&xs(2)].fluid_mb, 300);
+    }
+
+    #[test]
+    fn pending_kept_when_all_members_gone_and_not_given_to_new_network() {
+        let mut nodes = HashMap::new();
+        for x in 0..3 {
+            nodes.insert(xs(x), PipeNode::new(PipeKind::Fluid));
+        }
+        let members = connected_fluid_pipes(&nodes, &xs(0));
+        let mut pending = vec![PendingFluid {
+            members: members.clone(),
+            fluid: crate::fluid::WATER.into(),
+            mb: 300,
+        }];
+        for x in 0..3 {
+            nodes.remove(&xs(x));
+        }
+        // a different network built next to the old anchor
+        nodes.insert(PosKey::new("w", 0, 0, 1), PipeNode::new(PipeKind::Fluid));
+        settle_pending(&mut nodes, &mut pending, &PosKey::new("w", 0, 0, 1));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].members, members, "members kept while none exist");
+        assert_eq!(pipe_mb(&nodes), 0);
+        // a pipe placed back at a member position claims it
+        nodes.insert(xs(2), PipeNode::new(PipeKind::Fluid));
+        settle_pending(&mut nodes, &mut pending, &xs(2));
+        assert!(pending.is_empty());
+        assert_eq!(nodes[&xs(2)].fluid_mb, 300);
+    }
+
+    #[test]
+    fn salvage_respects_disabled_sides() {
+        let mut nodes = HashMap::new();
+        let mut a = water_pipe(900);
+        a.modes[5] = SideMode::Disabled; // east side of a towards b
+        nodes.insert(xs(0), a);
+        nodes.insert(xs(1), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&xs(0)).unwrap();
+        let mut pending = Vec::new();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut pending);
+        assert_eq!(nodes[&xs(1)].fluid_mb, 0);
+        assert!(pending.is_empty(), "no connected pipe: last pipe, dropped");
+
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(900));
+        let mut b = PipeNode::new(PipeKind::Fluid);
+        b.modes[4] = SideMode::Disabled; // west side of b facing a
+        nodes.insert(xs(1), b);
+        let taken = nodes.remove(&xs(0)).unwrap();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut pending);
+        assert_eq!(nodes[&xs(1)].fluid_mb, 0);
+    }
+
+    #[test]
+    fn salvage_skips_incompatible_neighbour_and_spreads_further() {
+        // a(leader) - b(lava) - c(empty): b cannot take water, c can
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(900));
+        let mut lava = PipeNode::new(PipeKind::Fluid);
+        lava.fluid_id = Some(crate::fluid::LAVA.into());
+        lava.fluid_mb = 100;
+        nodes.insert(xs(1), lava);
+        nodes.insert(xs(2), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&xs(0)).unwrap();
+        let mut pending = Vec::new();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut pending);
+        assert_eq!(nodes[&xs(2)].fluid_mb, 900);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn salvage_holds_fluid_when_connected_pipes_cannot_take_it() {
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(900));
+        let mut lava = PipeNode::new(PipeKind::Fluid);
+        lava.fluid_id = Some(crate::fluid::LAVA.into());
+        lava.fluid_mb = 100;
+        nodes.insert(xs(1), lava);
+        let taken = nodes.remove(&xs(0)).unwrap();
+        let mut pending = Vec::new();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut pending);
+        assert_eq!(nodes[&xs(1)].fluid_mb, 100);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].mb, 900);
+    }
+
+    #[test]
+    fn salvage_spreads_without_exceeding_cap() {
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(3000));
+        nodes.insert(xs(1), water_pipe(crate::fluid::PIPE_TANK_MB));
+        nodes.insert(xs(2), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&xs(0)).unwrap();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut Vec::new());
+        assert_eq!(nodes[&xs(1)].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(nodes[&xs(2)].fluid_mb, 3000);
+    }
+
+    #[test]
+    fn home_spreads_then_leftover_when_at_cap() {
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(crate::fluid::PIPE_TANK_MB - 500));
+        nodes.insert(xs(1), PipeNode::new(PipeKind::Fluid));
+        let left = home_extracted_fluid(&mut nodes, &xs(0), crate::fluid::WATER, 1500);
+        assert_eq!(left, 0);
+        assert_eq!(nodes[&xs(0)].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(nodes[&xs(1)].fluid_mb, 1000);
+        let left = home_extracted_fluid(&mut nodes, &xs(0), crate::fluid::WATER, 3000 + 700);
+        assert_eq!(left, 700, "never exceed 4000 mB per pipe");
+        assert_eq!(nodes[&xs(1)].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(nodes[&xs(0)].fluid_mb, crate::fluid::PIPE_TANK_MB);
+    }
+
+    #[test]
+    fn tank_extract_filter_skips_when_leader_gone() {
+        let leader = xs(0);
+        let other = xs(1);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), PipeNode::new(PipeKind::Fluid));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        assert_eq!(tank_extract_filter(&nodes, &leader), Some(None));
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
+        assert_eq!(
+            tank_extract_filter(&nodes, &leader),
+            None,
+            "gone leader must skip, not extract with a None filter"
+        );
+    }
+
+    #[test]
+    fn tick_extract_across_simulated_await() {
+        // Simulate: budget on live leader, IPC await (leader breaks), then either
+        // skip the commit or home an already-committed pull.
+        let leader = xs(0);
+        let other = xs(1);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), PipeNode::new(PipeKind::Fluid));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        let room = nodes[&leader].fluid_room();
+        assert_eq!(room, crate::fluid::PIPE_TANK_MB);
+        assert!(tank_extract_filter(&nodes, &leader).is_some());
+
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
+        assert!(
+            tank_extract_filter(&nodes, &leader).is_none(),
+            "after await: skip commit extract"
+        );
+
+        // In-flight extract already committed 500 mB from the tank.
+        let mut pending = Vec::new();
+        let rest = account_extract(
+            &mut nodes,
+            &mut pending,
+            &leader,
+            crate::fluid::WATER,
+            500,
+            0,
+        );
+        assert_eq!(rest, 0);
+        assert_eq!(nodes[&other].fluid_mb, 500);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn partial_reverse_into_full_tank_holds_remainder() {
+        let leader = xs(0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(crate::fluid::PIPE_TANK_MB));
+        let mut pending = Vec::new();
+        // 500 extracted, network full, source tank accepted 200
+        let rest = account_extract(
+            &mut nodes,
+            &mut pending,
+            &leader,
+            crate::fluid::WATER,
+            500,
+            200,
+        );
+        assert_eq!(rest, 300);
+        assert_eq!(nodes[&leader].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(pending[0].mb, 300);
+        settle_pending(&mut nodes, &mut pending, &leader);
+        assert_eq!(pending[0].mb, 300, "still no room; held for next tick");
+    }
+
+    #[test]
+    fn partial_reverse_into_cauldron_holds_remainder() {
+        let leftover = 1000;
+        let (_, rest) = crate::fluid::reverse_into_cauldron(
+            "minecraft:water_cauldron",
+            2,
+            crate::fluid::WATER,
+            leftover,
+        );
+        assert_eq!(rest, leftover - crate::fluid::WATER_LEVEL_MB);
+        let leader = xs(0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(crate::fluid::PIPE_TANK_MB));
+        let mut pending = Vec::new();
+        let held = account_extract(
+            &mut nodes,
+            &mut pending,
+            &leader,
+            crate::fluid::WATER,
+            leftover,
+            leftover - rest,
+        );
+        assert_eq!(held, rest);
+        assert_eq!(pending[0].mb, rest);
     }
 }

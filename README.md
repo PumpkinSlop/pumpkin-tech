@@ -9,7 +9,7 @@ Each plugin is its own WASM crate with its own namespace and resource pack.
 | Iron Chests | `plugins/iron-chests` | `iron_chests.wasm` | `ironchests` |
 | Pipes | `plugins/pipes` | `pipes.wasm` | `pipez` |
 
-The live server is the [PumpkinSlop/Pumpkin](https://github.com/PumpkinSlop/Pumpkin) fork (`d621e90ee`). This repo is **public**; it does **not** git-depend on private `PumpkinSlop/modkit`. Shared energy uses the published `modkit-energy.*` IPC contract (same approach as jack-o-storage `pf.rs`). Plugin globals use `tech_common::global_state!` (real globals on `wasm32-wasip3`; never `thread_local` there).
+The live server is the [PumpkinSlop/Pumpkin](https://github.com/PumpkinSlop/Pumpkin) fork (`d621e90ee`). This repo is **public**; it does **not** git-depend on private `PumpkinSlop/modkit`. Shared energy uses the published `modkit-energy.*` IPC contract against recipient `modkit-core` (same approach as jack-o-storage `pf.rs`). Fluid tanks use `modkit-core.fluid.*`. Plugin globals use `tech_common::global_state!` (real globals on `wasm32-wasip3`; never `thread_local` there).
 
 ## Iron Chests
 
@@ -24,8 +24,9 @@ Hoppers cannot feed plugin blocks. Item pipes (`pipez`) insert/extract through `
 Item, fluid, and energy pipes. Wrench a face: disabled → connected → extract → insert. Sneak-right-click (or a filter item) opens the 9-slot filter GUI. Speed / stack / energy upgrades right-click onto a pipe.
 
 - **Item** — vanilla containers + Iron Chests (`ironchests.inv.*`). Connected sides insert; wrench Extract on the source.
-- **Fluid** — cauldrons only (`water_cauldron` / `lava_cauldron` / empty `cauldron`). Leader holds a 4-bucket tank.
-- **Energy** — `modkit-energy` IPC. Wrench Extract toward a buffer (Stirling Dynamo). Connected and Insert sides push into receivers (JOS Controller). Air neighbours are skipped.
+- **Fluid** — cauldrons (`water_cauldron` / `lava_cauldron` / empty `cauldron`) and any `modkit-core` tank (e.g. pumpkin-dynamics Magmatic/Compression dynamos). Leader holds a 4-bucket tank. No mixing fluids.
+- **Energy** — `modkit-core` IPC (`modkit-energy.*` routes). Wrench Extract toward a buffer (Stirling Dynamo). Connected and Insert sides push into receivers (JOS Controller). Air neighbours are skipped.
+- **Redstone** — extracting pipe: Ignore / Off when powered (default) / On when powered. Cycle in the filter GUI (redstone torch slot).
 
 Networks are BFS-cached; only the leader pipe (min position) transfers each tick. `/pipez kit` (op 2).
 
@@ -47,9 +48,9 @@ Copy the `.wasm` into the server plugin folder. Resource packs are built by the 
 | Plugin | Depends on (load beside it) |
 | --- | --- |
 | `iron_chests.wasm` | none |
-| `pipes.wasm` | `iron_chests.wasm`, `modkit-energy.wasm` |
+| `pipes.wasm` | `iron_chests.wasm`, `modkit-core.wasm` |
 
-`modkit-energy.wasm` comes from private PumpkinSlop/modkit (`plugins/modkit-energy`). Energy pipes need it; Iron Chests do not. Load order: `modkit-energy` → `iron_chests` → `pipes`.
+`modkit-core.wasm` comes from private PumpkinSlop/modkit (`plugins/modkit-core`). Energy and fluid-tank pipes need it; Iron Chests do not. Load order: `modkit-core` → `iron_chests` → `pipes`.
 
 ## Docs
 

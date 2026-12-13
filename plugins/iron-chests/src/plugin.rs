@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use pumpkin_plugin_api::commands::CommandHandler;
 use pumpkin_plugin_api::data_components::DataComponent;
@@ -83,7 +84,7 @@ impl Chest {
 
 struct Session {
     key: PosKey,
-    inv: Inventory,
+    inv: Rc<Inventory>,
 }
 
 #[derive(Default)]
@@ -767,7 +768,7 @@ async fn open_screen(player: &Player, key: PosKey, tier: Tier) {
             (id.high, id.low, screen_id),
             Session {
                 key: key.clone(),
-                inv,
+                inv: Rc::new(inv),
             },
         );
         viewers_of(&st, &key) == 1
@@ -1086,12 +1087,18 @@ async fn shift_in(player: &Player, key: &PosKey, rel: u32, item: ItemStack) {
 }
 
 async fn refresh_session(player: &Player, skey: (u64, u64, u8), key: &PosKey) {
-    let session = STATE.with(|s| s.borrow_mut().sessions.remove(&skey));
-    if let Some(session) = session {
-        render(&session.inv, key).await;
-        STATE.with(|s| s.borrow_mut().sessions.insert(skey, session));
-        let _ = player;
+    // Clone the Rc, keep the session. Taking it out across `render` lets a
+    // chest tick see 0 viewers and close the lid (flicker on shift-click).
+    let inv = STATE.with(|s| {
+        s.borrow()
+            .sessions
+            .get(&skey)
+            .map(|sess| Rc::clone(&sess.inv))
+    });
+    if let Some(inv) = inv {
+        render(&inv, key).await;
     }
+    let _ = player;
 }
 
 struct OnClose;

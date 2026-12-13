@@ -60,7 +60,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<(String, Value), String> {
 /// Inventory IPC request shared by peek / insert / extract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvAt {
-    /// World UUID (hyphenated), same key as `modkit-energy`.
+    /// World UUID (hyphenated), same layout as energy `PosRef`.
     pub world: String,
     /// Block X.
     pub x: i32,

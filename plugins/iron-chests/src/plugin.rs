@@ -63,6 +63,7 @@ struct Chest {
     since_save: u32,
     saved: Option<Saved>,
     page: usize,
+    dirty: bool,
 }
 
 impl Chest {
@@ -74,6 +75,7 @@ impl Chest {
             since_save: 0,
             saved: None,
             page: 0,
+            dirty: true,
         }
     }
 }
@@ -218,6 +220,9 @@ fn handle_inv_ipc(message: &[u8]) -> core::result::Result<Vec<u8>, String> {
                     return 0u8;
                 };
                 let left = stack::insert(&mut c.slots, &Stack::new(&req.item, req.count));
+                if left < req.count {
+                    c.dirty = true;
+                }
                 req.count.saturating_sub(left)
             });
             encode_ok(&inserted)
@@ -226,9 +231,13 @@ fn handle_inv_ipc(message: &[u8]) -> core::result::Result<Vec<u8>, String> {
             let req: InvExtract = serde_json::from_value(body).map_err(|e| e.to_string())?;
             let took = STATE.with(|s| {
                 let mut st = s.borrow_mut();
-                st.chests
-                    .get_mut(&pos_from_at(&req.at))
-                    .and_then(|c| stack::extract(&mut c.slots, req.item.as_deref(), req.count))
+                st.chests.get_mut(&pos_from_at(&req.at)).and_then(|c| {
+                    let got = stack::extract(&mut c.slots, req.item.as_deref(), req.count);
+                    if got.is_some() {
+                        c.dirty = true;
+                    }
+                    got
+                })
             });
             encode_ok(&took)
         }
@@ -533,6 +542,7 @@ async fn try_upgrade(
             c.slots = chest::resize(std::mem::take(&mut c.slots), up.to.slots());
             c.page = 0;
             c.saved = None;
+            c.dirty = true;
         }
     });
     consume_one(player, hand, held_id).await;
@@ -759,6 +769,7 @@ fn restore_saved(world: &World, pos: BlockPos, key: &PosKey) {
                 tier: c.tier.path().to_string(),
                 slots: c.slots.clone(),
             });
+            c.dirty = false;
         }
     });
 }
@@ -839,10 +850,13 @@ async fn click_top(
     match click {
         ClickType::ShiftLeft | ClickType::ShiftRight => {
             let took = STATE.with(|s| {
-                s.borrow_mut()
-                    .chests
-                    .get_mut(key)
-                    .and_then(|c| c.slots.get_mut(idx).and_then(Option::take))
+                s.borrow_mut().chests.get_mut(key).and_then(|c| {
+                    let got = c.slots.get_mut(idx).and_then(Option::take);
+                    if got.is_some() {
+                        c.dirty = true;
+                    }
+                    got
+                })
             });
             if let Some(st) = took {
                 let left = inv
@@ -853,6 +867,7 @@ async fn click_top(
                     STATE.with(|s| {
                         if let Some(c) = s.borrow_mut().chests.get_mut(key) {
                             c.slots[idx] = Some(Stack::new(&st.item, n));
+                            c.dirty = true;
                         }
                     });
                 }
@@ -876,6 +891,7 @@ async fn click_top(
                     if have.count == 0 {
                         *cell = None;
                     }
+                    c.dirty = true;
                     Some(Stack::new(item, n))
                 });
                 if let Some(st) = took {
@@ -905,17 +921,22 @@ async fn click_top(
                         Some(cell @ None) => {
                             let n = amount.min(stack::stack_limit(&name));
                             *cell = Some(Stack::new(&name, n));
+                            c.dirty = true;
                             Put::Count(n)
                         }
                         Some(Some(have_s)) if have_s.item == name => {
                             let room = stack::stack_limit(&name) - have_s.count;
                             let n = amount.min(room);
                             have_s.count += n;
+                            if n > 0 {
+                                c.dirty = true;
+                            }
                             Put::Count(n)
                         }
                         Some(Some(have_s)) if !right => {
                             let old = have_s.clone();
                             *have_s = Stack::new(&name, have);
+                            c.dirty = true;
                             Put::Swap(old)
                         }
                         _ => Put::None,
@@ -964,7 +985,11 @@ async fn shift_in(player: &Player, key: &PosKey, rel: u32, item: ItemStack) {
     let have = item.get_count().await;
     let put = STATE.with(|s| {
         s.borrow_mut().chests.get_mut(key).map_or(0, |c| {
-            have.saturating_sub(stack::insert(&mut c.slots, &Stack::new(&name, have)))
+            let put = have.saturating_sub(stack::insert(&mut c.slots, &Stack::new(&name, have)));
+            if put > 0 {
+                c.dirty = true;
+            }
+            put
         })
     });
     if put == 0 {
@@ -1030,16 +1055,16 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
                 return None;
             }
             c.since_save = 0;
+            if !c.dirty {
+                return None;
+            }
             let snap = Saved {
                 tier: c.tier.path().to_string(),
                 slots: c.slots.clone(),
             };
-            if c.saved.as_ref() != Some(&snap) {
-                c.saved = Some(snap.clone());
-                Some(snap)
-            } else {
-                None
-            }
+            c.saved = Some(snap.clone());
+            c.dirty = false;
+            Some(snap)
         });
         if let Some(sv) = to_save {
             let json = serde_json::to_string(&sv).unwrap_or_else(|_| "{}".into());

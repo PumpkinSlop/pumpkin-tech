@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::filter::FilterMode;
-use crate::pos::{NEIGHBOURS, PosKey, SIDES};
+use crate::pos::{PosKey, SIDES};
 
 /// Plugin namespace.
 pub const NAMESPACE: &str = "pipez";
@@ -296,6 +296,9 @@ pub struct Network {
     pub inserts: Vec<Endpoint>,
     /// Round-robin cursor for insert distribution.
     pub rr: usize,
+    /// BFS from the leader at last rebuild. Fluid ticks reuse this instead of
+    /// walking the graph again.
+    pub walk: Vec<PosKey>,
 }
 
 impl Network {
@@ -303,6 +306,16 @@ impl Network {
     #[must_use]
     pub fn is_leader(&self, pos: &PosKey) -> bool {
         self.pipes.first() == Some(pos)
+    }
+
+    /// Fluid spread/room order: cached BFS, or sorted members if walk is empty.
+    #[must_use]
+    pub fn fluid_walk(&self) -> &[PosKey] {
+        if self.walk.is_empty() {
+            &self.pipes
+        } else {
+            &self.walk
+        }
     }
 }
 
@@ -358,6 +371,13 @@ pub fn rebuild(nodes: &HashMap<PosKey, PipeNode>) -> Vec<Network> {
                 }
             }
         }
+        // Rebuild BFS already starts at the min PosKey (the leader). Keep that
+        // order as the fluid walk before sorting members for the leader slot.
+        let walk = if kind == PipeKind::Fluid {
+            members.clone()
+        } else {
+            Vec::new()
+        };
         members.sort_by(|a, b| {
             a.world
                 .cmp(&b.world)
@@ -397,6 +417,7 @@ pub fn rebuild(nodes: &HashMap<PosKey, PipeNode>) -> Vec<Network> {
             extracts,
             inserts,
             rr: 0,
+            walk,
         });
     }
     out
@@ -547,15 +568,79 @@ pub fn connected_fluid_pipes(nodes: &HashMap<PosKey, PipeNode>, origin: &PosKey)
     order
 }
 
-/// Fluid id stored in the network connected to preferred.
+/// Fluid id stored on `pipes` (first non-empty tank).
 #[must_use]
-pub fn network_fluid_id(nodes: &HashMap<PosKey, PipeNode>, preferred: &PosKey) -> Option<String> {
-    for k in connected_fluid_pipes(nodes, preferred) {
-        if let Some(id) = nodes.get(&k).and_then(|n| n.fluid_id.clone()) {
+pub fn network_fluid_id_in<'a>(
+    nodes: &'a HashMap<PosKey, PipeNode>,
+    pipes: &[PosKey],
+) -> Option<&'a str> {
+    for k in pipes {
+        if let Some(id) = nodes.get(k).and_then(|n| n.fluid_id.as_deref()) {
             return Some(id);
         }
     }
     None
+}
+
+/// Fluid id stored in the network connected to preferred.
+#[must_use]
+pub fn network_fluid_id(nodes: &HashMap<PosKey, PipeNode>, preferred: &PosKey) -> Option<String> {
+    network_fluid_id_in(nodes, &connected_fluid_pipes(nodes, preferred)).map(str::to_string)
+}
+
+/// Free mB for `fid` on `pipes`. `0` if the network already holds another fluid.
+#[must_use]
+pub fn network_room_for(nodes: &HashMap<PosKey, PipeNode>, pipes: &[PosKey], fid: &str) -> i64 {
+    if pipes.is_empty() {
+        return 0;
+    }
+    if network_fluid_id_in(nodes, pipes).is_some_and(|id| id != fid) {
+        return 0;
+    }
+    let mut room = 0i64;
+    for k in pipes {
+        let Some(n) = nodes.get(k) else {
+            continue;
+        };
+        if n.kind != PipeKind::Fluid {
+            continue;
+        }
+        if n.fluid_id.as_deref().is_none_or(|id| id == fid) {
+            room += n.fluid_room();
+        }
+    }
+    room
+}
+
+/// Free mB on `pipes` for whatever fluid they already hold (or any, if empty).
+#[must_use]
+pub fn network_room(nodes: &HashMap<PosKey, PipeNode>, pipes: &[PosKey]) -> i64 {
+    match network_fluid_id_in(nodes, pipes) {
+        Some(id) => network_room_for(nodes, pipes, id),
+        None => pipes
+            .iter()
+            .map(|k| {
+                nodes
+                    .get(k)
+                    .filter(|n| n.kind == PipeKind::Fluid)
+                    .map_or(0, PipeNode::fluid_room)
+            })
+            .sum(),
+    }
+}
+
+/// Place extracted fluid onto `pipes` without exceeding the 4000 mB cap.
+#[must_use]
+pub fn home_extracted_fluid_in(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    pipes: &[PosKey],
+    fid: &str,
+    amount: i64,
+) -> i64 {
+    if amount <= 0 {
+        return 0;
+    }
+    spread_fluid(nodes, pipes, fid, amount)
 }
 
 /// Place extracted fluid into the network connected to preferred (preferred
@@ -569,20 +654,15 @@ pub fn home_extracted_fluid(
     fid: &str,
     amount: i64,
 ) -> i64 {
-    if amount <= 0 {
-        return 0;
-    }
     let pipes = connected_fluid_pipes(nodes, preferred);
-    spread_fluid(nodes, &pipes, fid, amount)
+    home_extracted_fluid_in(nodes, &pipes, fid, amount)
 }
 
-/// Take amount mB of fid off preferred, then the rest of its network. Returns
-/// how much was reserved. Call before an insert IPC; refund unused mB with
-/// home_extracted_fluid.
+/// Reserve `amount` mB of `fid` from `pipes` (order given).
 #[must_use]
-pub fn reserve_insert_fluid(
+pub fn reserve_insert_fluid_in(
     nodes: &mut HashMap<PosKey, PipeNode>,
-    preferred: &PosKey,
+    pipes: &[PosKey],
     fid: &str,
     amount: i64,
 ) -> i64 {
@@ -590,11 +670,11 @@ pub fn reserve_insert_fluid(
         return 0;
     }
     let mut got = 0i64;
-    for k in connected_fluid_pipes(nodes, preferred) {
+    for k in pipes {
         if got >= amount {
             break;
         }
-        let Some(node) = nodes.get_mut(&k) else {
+        let Some(node) = nodes.get_mut(k) else {
             continue;
         };
         if node.fluid_id.as_deref() != Some(fid) {
@@ -608,6 +688,20 @@ pub fn reserve_insert_fluid(
         got += take;
     }
     got
+}
+
+/// Take amount mB of fid off preferred, then the rest of its network. Returns
+/// how much was reserved. Call before an insert IPC; refund unused mB with
+/// home_extracted_fluid.
+#[must_use]
+pub fn reserve_insert_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    preferred: &PosKey,
+    fid: &str,
+    amount: i64,
+) -> i64 {
+    let pipes = connected_fluid_pipes(nodes, preferred);
+    reserve_insert_fluid_in(nodes, &pipes, fid, amount)
 }
 
 /// Fluid that no pipe or source could take (kept in memory only). Retried by
@@ -681,9 +775,52 @@ pub fn tank_extract_filter(
     Some(network_fluid_id(nodes, leader))
 }
 
+/// Push `mb` of `fid` onto `pending`, tagged with `members` (or `origin` if empty).
+pub fn hold_pending(
+    pending: &mut Vec<PendingFluid>,
+    members: &[PosKey],
+    origin: &PosKey,
+    fid: &str,
+    mb: i64,
+) {
+    if mb <= 0 {
+        return;
+    }
+    let members = if members.is_empty() {
+        vec![origin.clone()]
+    } else {
+        members.to_vec()
+    };
+    pending.push(PendingFluid {
+        members,
+        fluid: fid.to_string(),
+        mb,
+    });
+}
+
 /// Home `got` mB after an extract IPC, then apply how much the source took
 /// back (`reverse_accepted`). Remainder is held on `pending` (same policy as
 /// the plugin: in-memory, retried by [`settle_pending`] next tick).
+#[must_use]
+pub fn account_extract_in(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    pending: &mut Vec<PendingFluid>,
+    origin: &PosKey,
+    pipes: &[PosKey],
+    fid: &str,
+    got: i64,
+    reverse_accepted: i64,
+) -> i64 {
+    if got <= 0 {
+        return 0;
+    }
+    let leftover = home_extracted_fluid_in(nodes, pipes, fid, got);
+    let rest = leftover.saturating_sub(reverse_accepted.max(0));
+    hold_pending(pending, pipes, origin, fid, rest);
+    rest
+}
+
+/// [`account_extract_in`] after a BFS from `leader`.
 #[must_use]
 pub fn account_extract(
     nodes: &mut HashMap<PosKey, PipeNode>,
@@ -693,28 +830,19 @@ pub fn account_extract(
     got: i64,
     reverse_accepted: i64,
 ) -> i64 {
-    if got <= 0 {
-        return 0;
-    }
-    let leftover = home_extracted_fluid(nodes, leader, fid, got);
-    let rest = leftover.saturating_sub(reverse_accepted.max(0));
-    if rest > 0 {
-        let mut members = connected_fluid_pipes(nodes, leader);
-        if members.is_empty() {
-            members.push(leader.clone());
-        }
-        pending.push(PendingFluid {
-            members,
-            fluid: fid.to_string(),
-            mb: rest,
-        });
-    }
-    rest
+    let pipes = connected_fluid_pipes(nodes, leader);
+    account_extract_in(nodes, pending, leader, &pipes, fid, got, reverse_accepted)
 }
 
 /// Rehome fluid tanks after a rebuild: carry into the new leader, split
-/// proportionally when a network splits.
-pub fn settle_tanks(nodes: &mut HashMap<PosKey, PipeNode>, old: &[Network], new: &[Network]) {
+/// proportionally when a network splits. Amounts that do not fit under the
+/// 4000 mB cap go to `pending`.
+pub fn settle_tanks(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    old: &[Network],
+    new: &[Network],
+    pending: &mut Vec<PendingFluid>,
+) {
     let tanks: HashMap<PosKey, (Option<String>, i64)> = nodes
         .iter()
         .filter(|(_, n)| n.kind == PipeKind::Fluid)
@@ -765,7 +893,7 @@ pub fn settle_tanks(nodes: &mut HashMap<PosKey, PipeNode>, old: &[Network], new:
                 total * count as i64 / pipes_total as i64
             };
             leftover -= share;
-            put_leader_tank(nodes, new, i, id.clone(), share);
+            put_leader_tank(nodes, new, i, id.clone(), share, pending);
         }
     }
     for (i, net) in new.iter().enumerate() {
@@ -782,7 +910,7 @@ pub fn settle_tanks(nodes: &mut HashMap<PosKey, PipeNode>, old: &[Network], new:
                 mb += amt;
             }
         }
-        put_leader_tank(nodes, new, i, id, mb);
+        put_leader_tank(nodes, new, i, id, mb, pending);
     }
 }
 
@@ -792,6 +920,7 @@ fn put_leader_tank(
     i: usize,
     id: Option<String>,
     mb: i64,
+    pending: &mut Vec<PendingFluid>,
 ) {
     let mb = mb.max(0);
     if mb == 0 {
@@ -800,50 +929,17 @@ fn put_leader_tank(
     let Some(net) = nets.get(i) else {
         return;
     };
-    let Some(leader) = net.pipes.first() else {
+    let Some(fid) = id.as_deref() else {
         return;
     };
-    if add_fluid(nodes, leader, id.clone(), mb) {
+    let Some(origin) = net.pipes.first() else {
         return;
-    }
-    for p in &net.pipes {
-        if add_fluid(nodes, p, id.clone(), mb) {
-            return;
-        }
-    }
-    // Same or mixed fluid: still keep the millibuckets (may exceed cap).
-    if let Some(node) = nodes.get_mut(leader) {
-        if node.fluid_id.is_none() {
-            node.fluid_id = id;
-        }
-        node.fluid_mb += mb;
-    }
-}
-
-fn add_fluid(
-    nodes: &mut HashMap<PosKey, PipeNode>,
-    at: &PosKey,
-    id: Option<String>,
-    mb: i64,
-) -> bool {
-    let Some(node) = nodes.get_mut(at) else {
-        return false;
     };
-    if node.kind != PipeKind::Fluid {
-        return false;
+    let walk = net.fluid_walk();
+    let left = spread_fluid(nodes, walk, fid, mb);
+    if left > 0 {
+        hold_pending(pending, walk, origin, fid, left);
     }
-    let compatible = node
-        .fluid_id
-        .as_ref()
-        .is_none_or(|fid| id.as_ref() == Some(fid));
-    if !compatible {
-        return false;
-    }
-    if node.fluid_id.is_none() {
-        node.fluid_id = id;
-    }
-    node.fluid_mb += mb;
-    true
 }
 
 /// Map of pipe pos → network index.
@@ -862,12 +958,6 @@ pub fn index_of(networks: &[Network]) -> HashMap<PosKey, usize> {
 #[must_use]
 pub fn side_name(side: usize) -> &'static str {
     SIDES[side % 6]
-}
-
-/// Neighbour offset (re-export).
-#[must_use]
-pub fn offset(side: usize) -> (i32, i32, i32) {
-    NEIGHBOURS[side % 6]
 }
 
 /// Upgrade items in **registration order** (after the three block items).
@@ -926,12 +1016,9 @@ pub const ITEMS: [UpgradeItem; 6] = [
 /// Look up a pipe item.
 #[must_use]
 pub fn item_by_id(id: &str) -> Option<UpgradeItem> {
-    let id = if id.contains(':') {
-        id.to_string()
-    } else {
-        format!("pipez:{id}")
-    };
-    ITEMS.iter().copied().find(|i| i.id == id)
+    ITEMS.iter().copied().find(|i| {
+        i.id == id || i.path == id || i.id.strip_prefix("pipez:").is_some_and(|p| p == id)
+    })
 }
 
 /// Apply an upgrade item to a node. Returns true if something changed.
@@ -1165,7 +1252,7 @@ mod tests {
         nodes.insert(b.clone(), PipeNode::new(PipeKind::Fluid));
         let new = rebuild(&nodes);
         assert!(new[0].is_leader(&b));
-        settle_tanks(&mut nodes, &old, &new);
+        settle_tanks(&mut nodes, &old, &new, &mut Vec::new());
         assert_eq!(nodes[&b].fluid_mb, 1000);
         assert_eq!(nodes[&a].fluid_mb, 0);
     }
@@ -1185,7 +1272,7 @@ mod tests {
         nodes.get_mut(&a).unwrap().modes[5] = SideMode::Disabled;
         let new = rebuild(&nodes);
         assert_eq!(new.len(), 2);
-        settle_tanks(&mut nodes, &old, &new);
+        settle_tanks(&mut nodes, &old, &new, &mut Vec::new());
         let total = nodes[&a].fluid_mb + nodes[&b].fluid_mb;
         assert_eq!(total, 1000);
         assert!(nodes[&a].fluid_mb > 0 && nodes[&b].fluid_mb > 0);
@@ -1246,7 +1333,7 @@ mod tests {
         nodes.insert(PosKey::new("w", 1, 0, 0), PipeNode::new(PipeKind::Fluid));
         let new = rebuild(&nodes);
         assert_eq!(new.len(), 1);
-        settle_tanks(&mut nodes, &old, &new);
+        settle_tanks(&mut nodes, &old, &new, &mut Vec::new());
         let total: i64 = nodes.values().map(|n| n.fluid_mb).sum();
         assert_eq!(total, 2000, "joining 1000+1000 must not overwrite");
     }
@@ -1261,9 +1348,75 @@ mod tests {
         let old = rebuild(&nodes);
         nodes.insert(PosKey::new("w", 1, 0, 0), PipeNode::new(PipeKind::Fluid));
         let new = rebuild(&nodes);
-        settle_tanks(&mut nodes, &old, &new);
+        let mut pending = Vec::new();
+        settle_tanks(&mut nodes, &old, &new, &mut pending);
         let total: i64 = nodes.values().map(|n| n.fluid_mb).sum();
         assert_eq!(total, crate::fluid::PIPE_TANK_MB * 2);
+        assert!(
+            nodes
+                .values()
+                .all(|n| n.fluid_mb <= crate::fluid::PIPE_TANK_MB),
+            "spread must stay at or under cap"
+        );
+        assert!(pending.is_empty(), "8000 mB fits in three 4000 mB pipes");
+    }
+
+    #[test]
+    fn settle_sends_cap_leftover_to_pending() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(a.clone(), water_pipe(crate::fluid::PIPE_TANK_MB + 1500));
+        let old = rebuild(&nodes);
+        let new = rebuild(&nodes);
+        let mut pending = Vec::new();
+        settle_tanks(&mut nodes, &old, &new, &mut pending);
+        assert_eq!(nodes[&a].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].mb, 1500);
+    }
+
+    #[test]
+    fn network_room_sums_connected_compatible_pipes() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let b = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(a.clone(), water_pipe(1000));
+        nodes.insert(b.clone(), PipeNode::new(PipeKind::Fluid));
+        let walk = connected_fluid_pipes(&nodes, &a);
+        assert_eq!(
+            network_room_for(&nodes, &walk, crate::fluid::WATER),
+            crate::fluid::PIPE_TANK_MB - 1000 + crate::fluid::PIPE_TANK_MB
+        );
+        assert_eq!(network_room_for(&nodes, &walk, crate::fluid::LAVA), 0);
+        let far = PosKey::new("w", 50, 0, 0);
+        nodes.insert(far.clone(), PipeNode::new(PipeKind::Fluid));
+        let walk = connected_fluid_pipes(&nodes, &a);
+        assert_eq!(
+            network_room_for(&nodes, &walk, crate::fluid::WATER),
+            crate::fluid::PIPE_TANK_MB - 1000 + crate::fluid::PIPE_TANK_MB,
+            "unrelated pipe must not add room"
+        );
+    }
+
+    #[test]
+    fn rebuild_caches_fluid_walk_from_leader() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let b = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(a.clone(), PipeNode::new(PipeKind::Fluid));
+        nodes.insert(b.clone(), PipeNode::new(PipeKind::Fluid));
+        let nets = rebuild(&nodes);
+        assert_eq!(nets.len(), 1);
+        assert_eq!(
+            nets[0].walk,
+            connected_fluid_pipes(&nodes, &nets[0].pipes[0])
+        );
+        assert!(!nets[0].walk.is_empty());
+        let item = PosKey::new("w", 5, 0, 0);
+        nodes.insert(item, PipeNode::new(PipeKind::Item));
+        let nets = rebuild(&nodes);
+        let item_net = nets.iter().find(|n| n.kind == PipeKind::Item).unwrap();
+        assert!(item_net.walk.is_empty());
     }
 
     fn pipe_mb(nodes: &HashMap<PosKey, PipeNode>) -> i64 {

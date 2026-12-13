@@ -43,8 +43,9 @@ use tech_common::ipc::{
 use tech_common::pf;
 use tech_common::pipe::{
     self, ITEMS, NBT_FIELD, Network, PendingFluid, PipeKind, PipeNode, RedstoneMode, SideMode,
-    apply_upgrade, home_extracted_fluid, index_of, network_fluid_id, rebuild, reserve_insert_fluid,
-    salvage_fluid, settle_pending, settle_tanks, side_name, tank_extract_filter,
+    account_extract_in, apply_upgrade, hold_pending, home_extracted_fluid_in, index_of,
+    network_fluid_id_in, network_room, network_room_for, rebuild, reserve_insert_fluid_in,
+    salvage_fluid, settle_pending, settle_tanks, side_name,
 };
 use tech_common::pos::PosKey;
 use tech_common::redstone;
@@ -93,13 +94,14 @@ struct State {
     powered: HashMap<PosKey, bool>,
     /// Fluid no pipe or source could take; retried every fluid tick (not saved).
     pending_fluid: Vec<PendingFluid>,
+    last_saved: HashMap<PosKey, Saved>,
 }
 
 global_state! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Saved {
     kind: String,
     modes: Vec<String>,
@@ -489,6 +491,8 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
                     salvage_fluid(pipes, &key, &node, pending_fluid);
                 }
                 st.powered.remove(&key);
+                st.since_save.remove(&key);
+                st.last_saved.remove(&key);
                 st.dirty = true;
             });
             drop_upgrades(&ev.target_world, ev.block_pos, &node).await;
@@ -758,9 +762,26 @@ fn restore(world: &World, pos: BlockPos, key: &PosKey, kind: PipeKind) {
         node.redstone = RedstoneMode::parse(&sv.redstone);
     }
     STATE.with(|s| {
-        s.borrow_mut().pipes.insert(key.clone(), node);
-        s.borrow_mut().dirty = true;
+        let mut st = s.borrow_mut();
+        st.last_saved.insert(key.clone(), saved_from(kind, &node));
+        st.pipes.insert(key.clone(), node);
+        st.dirty = true;
     });
+}
+
+fn saved_from(kind: PipeKind, node: &PipeNode) -> Saved {
+    Saved {
+        kind: kind.path().to_string(),
+        modes: node.modes.iter().map(|m| m.as_str().to_string()).collect(),
+        filters: node.filters.clone(),
+        filter_mode: node.filter_mode.as_str().to_string(),
+        speed: node.speed,
+        stack: node.stack,
+        energy: node.energy,
+        fluid_id: node.fluid_id.clone(),
+        fluid_mb: node.fluid_mb,
+        redstone: node.redstone.as_str().to_string(),
+    }
 }
 
 fn rebuild_if_dirty() {
@@ -771,7 +792,14 @@ fn rebuild_if_dirty() {
         }
         let old = std::mem::take(&mut st.networks);
         let new = rebuild(&st.pipes);
-        settle_tanks(&mut st.pipes, &old, &new);
+        {
+            let State {
+                pipes,
+                pending_fluid,
+                ..
+            } = &mut *st;
+            settle_tanks(pipes, &old, &new, pending_fluid);
+        }
         st.index = index_of(&new);
         st.networks = new;
         st.dirty = false;
@@ -821,18 +849,12 @@ fn maybe_save(world: &World, pos: BlockPos, key: &PosKey, kind: PipeKind) {
             return None;
         }
         *n = 0;
-        st.pipes.get(key).map(|node| Saved {
-            kind: kind.path().to_string(),
-            modes: node.modes.iter().map(|m| m.as_str().to_string()).collect(),
-            filters: node.filters.clone(),
-            filter_mode: node.filter_mode.as_str().to_string(),
-            speed: node.speed,
-            stack: node.stack,
-            energy: node.energy,
-            fluid_id: node.fluid_id.clone(),
-            fluid_mb: node.fluid_mb,
-            redstone: node.redstone.as_str().to_string(),
-        })
+        let sv = st.pipes.get(key).map(|node| saved_from(kind, node))?;
+        if st.last_saved.get(key) == Some(&sv) {
+            return None;
+        }
+        st.last_saved.insert(key.clone(), sv.clone());
+        Some(sv)
     });
     if let Some(sv) = snap {
         let json = serde_json::to_string(&sv).unwrap_or_else(|_| "{}".into());
@@ -1081,7 +1103,7 @@ async fn ipc_send(plugin: &str, bytes: Vec<u8>) -> core::result::Result<Vec<u8>,
     }
 }
 
-fn cauldron_level(world: &World, pos: BlockPos) -> (String, i32) {
+fn neighbour_view(world: &World, pos: BlockPos) -> (String, i32, bool) {
     let st = world.get_block_state(pos);
     let level = st
         .properties
@@ -1089,7 +1111,12 @@ fn cauldron_level(world: &World, pos: BlockPos) -> (String, i32) {
         .find(|(k, _)| k == "level")
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(3);
-    (st.block_name, level)
+    (st.block_name, level, st.is_air)
+}
+
+fn cauldron_level(world: &World, pos: BlockPos) -> (String, i32) {
+    let (name, level, _) = neighbour_view(world, pos);
+    (name, level)
 }
 
 async fn set_cauldron(world: &World, pos: BlockPos, name: &str, level: i32) {
@@ -1109,30 +1136,15 @@ async fn set_cauldron(world: &World, pos: BlockPos, name: &str, level: i32) {
     }
 }
 
-fn home_fluid(leader: &PosKey, fid: &str, amount: i64) -> i64 {
-    STATE.with(|s| home_extracted_fluid(&mut s.borrow_mut().pipes, leader, fid, amount))
-}
-
-fn reserve_fluid(leader: &PosKey, fid: &str, amount: i64) -> i64 {
-    STATE.with(|s| reserve_insert_fluid(&mut s.borrow_mut().pipes, leader, fid, amount))
-}
-
-fn hold_fluid(anchor: &PosKey, fid: &str, mb: i64) {
-    if mb > 0 {
-        STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            let mut members = tech_common::pipe::connected_fluid_pipes(&st.pipes, anchor);
-            if members.is_empty() {
-                // Whole network gone: remember where it was.
-                members.push(anchor.clone());
-            }
-            st.pending_fluid.push(PendingFluid {
-                members,
-                fluid: fid.to_string(),
-                mb,
-            });
-        });
-    }
+fn fluid_walk(leader: &PosKey) -> Vec<PosKey> {
+    STATE.with(|s| {
+        let st = s.borrow();
+        st.index
+            .get(leader)
+            .and_then(|i| st.networks.get(*i))
+            .map(|n| n.fluid_walk().to_vec())
+            .unwrap_or_default()
+    })
 }
 
 fn settle_held_fluid(leader: &PosKey) {
@@ -1147,19 +1159,24 @@ fn settle_held_fluid(leader: &PosKey) {
     });
 }
 
-/// Room on the leader, or 0 if it is gone.
-fn leader_room(leader: &PosKey) -> i64 {
-    STATE.with(|s| s.borrow().pipes.get(leader).map_or(0, PipeNode::fluid_room))
+fn leader_present(leader: &PosKey) -> bool {
+    STATE.with(|s| s.borrow().pipes.contains_key(leader))
 }
 
-/// Room for fid on the leader; 0 if the leader is gone or the network holds another fluid.
-fn leader_room_for(leader: &PosKey, fid: &str) -> i64 {
-    let held = STATE.with(|s| network_fluid_id(&s.borrow().pipes, leader));
-    if held.is_some_and(|id| id != fid) {
-        0
-    } else {
-        leader_room(leader)
-    }
+fn room_in(walk: &[PosKey], fid: Option<&str>) -> i64 {
+    STATE.with(|s| {
+        let pipes = &s.borrow().pipes;
+        match fid {
+            Some(id) => network_room_for(pipes, walk, id),
+            None => network_room(pipes, walk),
+        }
+    })
+}
+
+fn hold_rest(leader: &PosKey, walk: &[PosKey], fid: &str, rest: i64) {
+    STATE.with(|s| {
+        hold_pending(&mut s.borrow_mut().pending_fluid, walk, leader, fid, rest);
+    });
 }
 
 async fn tick_fluids(
@@ -1170,6 +1187,7 @@ async fn tick_fluids(
 ) {
     let uuid = world_key(world);
     settle_held_fluid(leader);
+    let walk = fluid_walk(leader);
     let Some(rate) = STATE.with(|s| s.borrow().pipes.get(leader).map(PipeNode::fluid_rate)) else {
         return;
     };
@@ -1177,44 +1195,43 @@ async fn tick_fluids(
         if !extract_enabled(world, &ex.pipe) {
             continue;
         }
-        // The leader can be broken while an earlier extract awaited: skip, never
-        // extract into a network that has nowhere to put it.
-        if leader_room(leader) <= 0 {
+        // Leader gone mid-tick: skip. Room is the whole connected network.
+        if !leader_present(leader) || room_in(&walk, None) <= 0 {
             continue;
         }
         let at = bp(&ex.neighbor);
-        let (name, level) = cauldron_level(world, at);
+        let (name, level, air) = neighbour_view(world, at);
         if let Some((fid, _)) = fluid::from_cauldron(&name, level) {
             if !node_allows(&ex.pipe, fid) {
                 continue;
             }
-            let want = rate.min(leader_room_for(leader, fid));
+            let want = rate.min(room_in(&walk, Some(fid)));
             let Some((new_block, new_level, took)) = fluid::extract_cauldron(&name, level, want)
             else {
                 continue;
             };
             set_cauldron(world, at, new_block, new_level).await;
-            let leftover = home_fluid(leader, fid, took);
+            let leftover = STATE
+                .with(|s| home_extracted_fluid_in(&mut s.borrow_mut().pipes, &walk, fid, took));
             if leftover > 0 {
-                // Put back what the cauldron can still take; hold the rest.
                 let (name, level) = cauldron_level(world, at);
                 let (change, rest) = fluid::reverse_into_cauldron(&name, level, fid, leftover);
                 if let Some((nb, nl)) = change {
                     set_cauldron(world, at, nb, nl).await;
                 }
-                hold_fluid(leader, fid, rest);
+                hold_rest(leader, &walk, fid, rest);
             }
             continue;
         }
-        if world.get_block_state(at).is_air {
+        if air {
             continue;
         }
-        let Some(filter) = STATE.with(|s| tank_extract_filter(&s.borrow().pipes, leader)) else {
+        if !leader_present(leader) {
             continue;
-        };
-        let room = filter
-            .as_deref()
-            .map_or_else(|| leader_room(leader), |fid| leader_room_for(leader, fid));
+        }
+        let filter: Option<String> =
+            STATE.with(|s| network_fluid_id_in(&s.borrow().pipes, &walk).map(str::to_string));
+        let room = room_in(&walk, filter.as_deref());
         let want = rate.min(room);
         if want <= 0 {
             continue;
@@ -1224,12 +1241,10 @@ async fn tick_fluids(
         };
         // Leader can vanish during the simulate await: skip the commit extract
         // instead of pulling with a None filter into a gone network.
-        let Some(filter) = STATE.with(|s| tank_extract_filter(&s.borrow().pipes, leader)) else {
+        if !leader_present(leader) {
             continue;
-        };
-        let room = filter
-            .as_deref()
-            .map_or_else(|| leader_room(leader), |fid| leader_room_for(leader, fid));
+        }
+        let room = room_in(&walk, Some(&sim.fluid));
         let take = sim.amount.min(want).min(room);
         if take <= 0 || !node_allows(&ex.pipe, &sim.fluid) {
             continue;
@@ -1238,17 +1253,27 @@ async fn tick_fluids(
             continue;
         };
         if got.amount > 0 {
-            let leftover = home_fluid(leader, &got.fluid, got.amount);
+            let leftover = STATE.with(|s| {
+                home_extracted_fluid_in(&mut s.borrow_mut().pipes, &walk, &got.fluid, got.amount)
+            });
             if leftover > 0 {
-                // Reverse into the source; whatever it does not accept is held.
                 let accepted = tanks::insert_at(&uuid, at, &got.fluid, leftover, false).await;
-                hold_fluid(leader, &got.fluid, fluid::unaccepted(leftover, &accepted));
+                hold_rest(
+                    leader,
+                    &walk,
+                    &got.fluid,
+                    fluid::unaccepted(leftover, &accepted),
+                );
             }
         }
     }
-    let fid = STATE.with(|s| network_fluid_id(&s.borrow().pipes, leader));
-    let Some(fid) = fid else { return };
-    let mut left = reserve_fluid(leader, &fid, rate);
+    let Some(fid) =
+        STATE.with(|s| network_fluid_id_in(&s.borrow().pipes, &walk).map(str::to_string))
+    else {
+        return;
+    };
+    let mut left =
+        STATE.with(|s| reserve_insert_fluid_in(&mut s.borrow_mut().pipes, &walk, &fid, rate));
     if left <= 0 {
         return;
     }
@@ -1263,13 +1288,13 @@ async fn tick_fluids(
             continue;
         }
         let at = bp(&ins.neighbor);
-        let (name, level) = cauldron_level(world, at);
+        let (name, level, air) = neighbour_view(world, at);
         if let Some((nb, nl, used)) = fluid::insert_cauldron(&name, level, &fid, left) {
             set_cauldron(world, at, nb, nl).await;
             left -= used.clamp(0, left);
             continue;
         }
-        if world.get_block_state(at).is_air {
+        if air {
             continue;
         }
         if let Ok(used) = tanks::insert_at(&uuid, at, &fid, left, false).await {
@@ -1277,8 +1302,15 @@ async fn tick_fluids(
         }
     }
     if left > 0 {
-        let rest = home_fluid(leader, &fid, left);
-        hold_fluid(leader, &fid, rest);
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let State {
+                pipes,
+                pending_fluid,
+                ..
+            } = &mut *st;
+            let _ = account_extract_in(pipes, pending_fluid, leader, &walk, &fid, left, 0);
+        });
     }
 }
 

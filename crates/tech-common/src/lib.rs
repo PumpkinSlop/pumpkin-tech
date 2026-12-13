@@ -11,10 +11,12 @@
 pub mod global;
 pub mod chest;
 pub mod filter;
+pub mod fluid;
 pub mod host;
 pub mod ipc;
 pub mod nbt;
 pub mod pf;
+pub mod pipe;
 pub mod png;
 pub mod pos;
 pub mod stack;

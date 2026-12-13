@@ -44,18 +44,21 @@ Platform notes:
 
 ## Pipez ([henkelmax/pipez](https://github.com/henkelmax/pipez))
 
-Ships in a follow-up PR (`plugins/pipes`). Planned:
-
 | Pipez | pumpkin-tech | Status | Notes |
 | --- | --- | --- | --- |
-| Item / fluid / energy pipes | planned | missing (this PR) | |
-| Per-side extract / insert / disabled | planned | missing (this PR) | Stored on the block entity, not block states (would be 4^6 states) |
-| Filters | planned | missing (this PR) | id-only (I2) |
-| Speed / stack upgrades | planned | missing (this PR) | |
+| Item / fluid / energy pipes | `pipez:item_pipe` / `fluid_pipe` / `energy_pipe` | done | Separate kinds; visual 6-bool sides |
+| Per-side extract / insert / disabled | wrench on clicked face | done | Stored on the block entity, not block states (would be 4^6 states) |
+| Filters | sneak-open Generic9x3 | partial | id-only (I2); allow/block; 9 ghost slots |
+| Speed upgrade | `pipez:speed_upgrade` | done | 0..=3, rate `1<<n` |
+| Stack upgrade | `pipez:stack_upgrade` | done | Item pipes: ×64 |
+| Energy upgrade | `pipez:energy_upgrade` | done | Energy pipes: ×4 PF |
+| Default insert on connected inventories | item / energy | done | Connected inserts into inventories / PF buffers; air is skipped |
 | Rendered pipe items in transit | — | **blocked-by-platform** | No display-entity helper wired |
-| Fluid machines | cauldrons only | **blocked-by-platform** (FL1) | |
-| Energy through pipes | `modkit-energy` IPC | planned | Dynamo push into neighbours already works without pipes; pipes move PF over distance |
+| Fluid machines | cauldrons only | **blocked-by-platform** (FL1) | 4-bucket leader tank; water levels via `resolve-block-state` |
+| Energy through pipes | `modkit-energy` extract/insert | done | Dynamo push into neighbours already works without pipes; pipes move PF over distance |
 | Redstone control | — | **blocked-by-platform** | No redstone output from custom blocks |
+| Round-robin distribution | item inserts | done | Cached network `rr` |
+| Gas / heat pipes | — | missing | Not requested |
 
 ## Host / packaging
 

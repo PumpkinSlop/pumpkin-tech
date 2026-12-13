@@ -334,6 +334,34 @@ impl Saved {
     }
 }
 
+/// Load persisted slots onto a chest that has not been restored yet.
+///
+/// `restored == true` (fresh place, or already loaded) keeps `slots`. First sight
+/// after a restart (`restored == false`) takes `saved` if present.
+#[must_use]
+pub fn restore_slots(
+    restored: bool,
+    fallback: Tier,
+    slots: Vec<Option<Stack>>,
+    saved: Option<Saved>,
+) -> (bool, Tier, Vec<Option<Stack>>) {
+    if restored {
+        return (true, fallback, slots);
+    }
+    if let Some(sv) = saved {
+        let tier = Tier::parse(&sv.tier).unwrap_or(fallback);
+        (true, tier, resize(sv.slots, tier.slots()))
+    } else {
+        (true, fallback, slots)
+    }
+}
+
+/// Remaining count after consuming one item. `None` means the stack is gone.
+#[must_use]
+pub const fn consume_one_count(count: u8) -> Option<u8> {
+    if count <= 1 { None } else { Some(count - 1) }
+}
+
 /// Shaped recipe: id, output, count, rows, keys.
 pub type Shaped = (
     &'static str,
@@ -534,5 +562,31 @@ mod tests {
         assert!(!u.from.matches("ironchests:iron_chest"));
         let u = upgrade_by_id("ironchests:iron_gold_upgrade").unwrap();
         assert!(u.from.matches("ironchests:iron_chest"));
+    }
+
+    #[test]
+    fn first_sight_loads_saved_slots() {
+        let saved = Saved {
+            tier: "iron_chest".into(),
+            slots: vec![Some(Stack::new("minecraft:dirt", 8))],
+        };
+        let empty = vec![None; Tier::Iron.slots()];
+        let (restored, tier, slots) =
+            restore_slots(false, Tier::Iron, empty.clone(), Some(saved.clone()));
+        assert!(restored);
+        assert_eq!(tier, Tier::Iron);
+        assert_eq!(slots[0].as_ref().unwrap().count, 8);
+        let (restored, _, slots) = restore_slots(true, Tier::Iron, empty, Some(saved));
+        assert!(restored);
+        assert!(
+            slots[0].is_none(),
+            "already-restored must not overwrite live"
+        );
+    }
+
+    #[test]
+    fn consume_one_count_clears_last_item() {
+        assert_eq!(consume_one_count(1), None);
+        assert_eq!(consume_one_count(4), Some(3));
     }
 }

@@ -28,7 +28,9 @@ use pumpkin_plugin_api::resource_pack;
 use pumpkin_plugin_api::world::{BlockFlags, BlockPos, World};
 use pumpkin_plugin_api::{
     Context, Ingredient, ItemStack, Plugin, PluginMetadata, Result, Screen, Server,
-    ShapedRecipeBuilder, TextComponent, block_entity::BlockEntityType, common::ClickType,
+    ShapedRecipeBuilder, TextComponent,
+    block_entity::BlockEntityType,
+    common::{ClickType, Hand},
     events_wit::InteractAction,
 };
 use tech_common::chest::{
@@ -67,7 +69,7 @@ impl Chest {
         Self {
             tier,
             slots: vec![None; tier.slots()],
-            restored: true,
+            restored: false,
             since_save: 0,
             saved: None,
             page: 0,
@@ -413,10 +415,16 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockBreakEvent>) {
         let Ok(ev) = event.get() else { return };
         let key = key_of(&ev.target_world, ev.block_pos);
-        let removed = STATE.with(|s| s.borrow_mut().chests.remove(&key));
-        if let Some(chest) = removed
-            && ev.should_drop
+        if let Some(tier) =
+            tier_at(&ev.target_world, ev.block_pos).or_else(|| Tier::parse(&ev.block))
         {
+            track(&ev.target_world, ev.block_pos, tier);
+            restore_saved(&ev.target_world, ev.block_pos, &key);
+        }
+        let removed = STATE.with(|s| s.borrow_mut().chests.remove(&key));
+        // Always drop contents. Creative / SKIP_DROPS still deletes the block
+        // entity; never throw the inventory away.
+        if let Some(chest) = removed {
             let at = (
                 f64::from(ev.block_pos.x) + 0.5,
                 f64::from(ev.block_pos.y) + 0.5,
@@ -440,10 +448,10 @@ impl EventHandler<PlayerInteractEvent> for OnInteract {
             return;
         }
         let Some(pos) = ev.clicked_pos else { return };
-        if let Some(hand) = ev.player.get_inventory().get_main_hand() {
-            let id = hand.get_registry_key().await;
+        if let Some(held) = ev.player.get_inventory().get_item_in_hand(ev.hand) {
+            let id = held.get_registry_key().await;
             if let Some(up) = chest::upgrade_by_id(&id)
-                && try_upgrade(&ev.player, &ev.target_world, pos, up, &hand).await
+                && try_upgrade(&ev.player, &ev.target_world, pos, up, ev.hand, &id).await
             {
                 let _ = event.update(|e| e.cancelled = true);
                 return;
@@ -473,12 +481,14 @@ async fn try_upgrade(
     world: &World,
     pos: BlockPos,
     up: Upgrade,
-    held: &ItemStack,
+    hand: Hand,
+    held_id: &str,
 ) -> bool {
     let vanilla = world.get_block_state(pos);
     let vanilla_id = vanilla.block_name.clone();
     if up.from.matches(&vanilla_id) {
         let items = read_vanilla_slots(world, pos).await;
+        clear_vanilla_slots(world, pos).await;
         let facing = facing_index(world, pos);
         if !place_tier(world, pos, up.to, facing).await {
             return false;
@@ -491,7 +501,7 @@ async fn try_upgrade(
             c.restored = true;
             st.chests.insert(key, c);
         });
-        consume_one(player, held).await;
+        consume_one(player, hand, held_id).await;
         player.send_system_message(TextComponent::text(up.to.display()), true);
         return true;
     }
@@ -515,7 +525,7 @@ async fn try_upgrade(
             c.saved = None;
         }
     });
-    consume_one(player, held).await;
+    consume_one(player, hand, held_id).await;
     player.send_system_message(TextComponent::text(up.to.display()), true);
     true
 }
@@ -534,6 +544,12 @@ async fn place_tier(world: &World, pos: BlockPos, tier: Tier, facing: usize) -> 
         .await;
     let _ = world.set_plugin_block_entity(pos, tier.block_id());
     true
+}
+
+async fn clear_vanilla_slots(world: &World, pos: BlockPos) {
+    if let Some(inv) = world.get_block_entity(pos).and_then(container_inv) {
+        inv.clear().await;
+    }
 }
 
 async fn read_vanilla_slots(world: &World, pos: BlockPos) -> Vec<Option<Stack>> {
@@ -574,33 +590,21 @@ fn container_inv(be: BlockEntityType) -> Option<Inventory> {
     }
 }
 
-async fn consume_one(player: &Player, held: &ItemStack) {
-    let n = held.get_count().await;
-    if n <= 1 {
-        let inv = player.get_inventory();
-        if let Some(hand) = inv.get_main_hand() {
-            let _ = hand;
-            let mut contents = inv.get_storage_contents();
-            // Hotbar is storage indices 0-8; selected slot is unknown here, so
-            // decrement by clearing a matching stack of 1 or reducing count.
-            for cell in &mut contents {
-                if let Some(it) = cell {
-                    let id = it.get_registry_key().await;
-                    if chest::upgrade_by_id(&id).is_some() {
-                        let c = it.get_count().await;
-                        if c <= 1 {
-                            *cell = None;
-                        } else {
-                            it.set_count(c - 1).await;
-                        }
-                        break;
-                    }
-                }
-            }
-            inv.set_storage_contents(contents).await;
+async fn consume_one(player: &Player, hand: Hand, id: &str) {
+    let inv = player.get_inventory();
+    let Some(item) = inv.get_item_in_hand(hand) else {
+        return;
+    };
+    let name = stack::normalize(&item.get_registry_key().await);
+    if name != stack::normalize(id) {
+        return;
+    }
+    match chest::consume_one_count(item.get_count().await) {
+        None => inv.set_item_in_hand(hand, None).await,
+        Some(n) => {
+            item.set_count(n).await;
+            inv.set_item_in_hand(hand, Some(item)).await;
         }
-    } else {
-        held.set_count(n - 1).await;
     }
 }
 
@@ -720,17 +724,15 @@ fn restore_saved(world: &World, pos: BlockPos, key: &PosKey) {
         .and_then(|t| serde_json::from_str::<Saved>(&t).ok());
     STATE.with(|s| {
         if let Some(c) = s.borrow_mut().chests.get_mut(key) {
-            c.restored = true;
-            if let Some(sv) = saved {
-                if let Some(t) = Tier::parse(&sv.tier) {
-                    c.tier = t;
-                }
-                c.slots = chest::resize(sv.slots, c.tier.slots());
-                c.saved = Some(Saved {
-                    tier: c.tier.path().to_string(),
-                    slots: c.slots.clone(),
-                });
-            }
+            let (restored, tier, slots) =
+                chest::restore_slots(c.restored, c.tier, std::mem::take(&mut c.slots), saved);
+            c.restored = restored;
+            c.tier = tier;
+            c.slots = slots;
+            c.saved = Some(Saved {
+                tier: c.tier.path().to_string(),
+                slots: c.slots.clone(),
+            });
         }
     });
 }
@@ -1091,6 +1093,13 @@ pumpkin_plugin_api::register_plugin!(IronChestsPlugin);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_chest_is_unrestored() {
+        let c = Chest::new(Tier::Iron);
+        assert!(!c.restored, "first sight after load must read NBT");
+        assert!(c.slots.iter().all(Option::is_none));
+    }
 
     #[test]
     fn ipc_peek_unknown_is_absent() {

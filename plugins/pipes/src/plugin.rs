@@ -480,7 +480,14 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
         if let Some(node) = removed {
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
-                salvage_fluid(&mut st.pipes, &key, &node);
+                {
+                    let State {
+                        pipes,
+                        pending_fluid,
+                        ..
+                    } = &mut *st;
+                    salvage_fluid(pipes, &key, &node, pending_fluid);
+                }
                 st.powered.remove(&key);
                 st.dirty = true;
             });
@@ -1113,8 +1120,14 @@ fn reserve_fluid(leader: &PosKey, fid: &str, amount: i64) -> i64 {
 fn hold_fluid(anchor: &PosKey, fid: &str, mb: i64) {
     if mb > 0 {
         STATE.with(|s| {
-            s.borrow_mut().pending_fluid.push(PendingFluid {
-                anchor: anchor.clone(),
+            let mut st = s.borrow_mut();
+            let mut members = tech_common::pipe::connected_fluid_pipes(&st.pipes, anchor);
+            if members.is_empty() {
+                // Whole network gone: remember where it was.
+                members.push(anchor.clone());
+            }
+            st.pending_fluid.push(PendingFluid {
+                members,
                 fluid: fid.to_string(),
                 mb,
             });
@@ -1197,7 +1210,10 @@ async fn tick_fluids(
             continue;
         }
         let filter = STATE.with(|s| network_fluid_id(&s.borrow().pipes, leader));
-        let want = rate.min(leader_room(leader));
+        let room = filter
+            .as_deref()
+            .map_or_else(|| leader_room(leader), |fid| leader_room_for(leader, fid));
+        let want = rate.min(room);
         if want <= 0 {
             continue;
         }

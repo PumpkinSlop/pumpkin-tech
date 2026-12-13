@@ -402,32 +402,113 @@ pub fn rebuild(nodes: &HashMap<PosKey, PipeNode>) -> Vec<Network> {
     out
 }
 
-/// Move `node`'s tank onto a remaining same-kind neighbour (break-leader).
-pub fn salvage_fluid(nodes: &mut HashMap<PosKey, PipeNode>, removed: &PosKey, node: &PipeNode) {
+/// Spread mb of fid over pipes (in order), filling each compatible pipe up to
+/// PIPE_TANK_MB first. Only when every compatible pipe is full does the rest
+/// overflow onto the first compatible pipe. Returns mB that found no
+/// compatible pipe.
+fn spread_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    pipes: &[PosKey],
+    fid: &str,
+    mb: i64,
+) -> i64 {
+    let compatible = |n: &PipeNode| {
+        n.kind == PipeKind::Fluid && n.fluid_id.as_deref().is_none_or(|id| id == fid)
+    };
+    let mut left = mb.max(0);
+    let mut first: Option<PosKey> = None;
+    for k in pipes {
+        if left == 0 {
+            break;
+        }
+        let Some(node) = nodes.get_mut(k) else {
+            continue;
+        };
+        if !compatible(node) {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(k.clone());
+        }
+        let put = node.fluid_room().min(left);
+        if put > 0 {
+            if node.fluid_id.is_none() {
+                node.fluid_id = Some(fid.to_string());
+            }
+            node.fluid_mb += put;
+            left -= put;
+        }
+    }
+    if left > 0
+        && let Some(k) = first
+        && let Some(node) = nodes.get_mut(&k)
+    {
+        node.fluid_mb += left;
+        left = 0;
+    }
+    left
+}
+
+/// Fluid pipes connected to removed across an enabled side of removed and an
+/// enabled facing side of the neighbour (removed is no longer in nodes).
+fn connected_neighbours(
+    nodes: &HashMap<PosKey, PipeNode>,
+    removed: &PosKey,
+    node: &PipeNode,
+) -> Vec<PosKey> {
+    let mut out = Vec::new();
+    for (side, mode) in node.modes.iter().enumerate() {
+        if !mode.connects() {
+            continue;
+        }
+        let npos = removed.neighbour(side);
+        if nodes.get(&npos).is_some_and(|n| {
+            n.kind == PipeKind::Fluid && n.modes[PosKey::opposite(side)].connects()
+        }) {
+            out.push(npos);
+        }
+    }
+    out
+}
+
+/// Move the broken pipe's tank into the network(s) it was connected to.
+/// Only neighbours joined through enabled sides on both ends count, and the
+/// fluid is spread over the whole connected network without exceeding the
+/// 4000 mB cap unless every pipe is full. Fluid goes to pending when connected
+/// pipes exist but none can take it (other fluid). It is dropped only when the
+/// broken pipe was the last pipe of its network.
+pub fn salvage_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    removed: &PosKey,
+    node: &PipeNode,
+    pending: &mut Vec<PendingFluid>,
+) {
     if node.kind != PipeKind::Fluid || node.fluid_mb <= 0 {
         return;
     }
-    for side in 0..6 {
-        let npos = removed.neighbour(side);
-        let Some(other) = nodes.get_mut(&npos) else {
-            continue;
-        };
-        if other.kind != PipeKind::Fluid {
-            continue;
-        }
-        let same = other
-            .fluid_id
-            .as_ref()
-            .is_none_or(|id| node.fluid_id.as_ref() == Some(id));
-        if !same {
-            continue;
-        }
-        if other.fluid_id.is_none() {
-            other.fluid_id = node.fluid_id.clone();
-        }
-        // May exceed PIPE_TANK_MB; draining inserts pull it back down.
-        other.fluid_mb += node.fluid_mb;
+    let Some(fid) = node.fluid_id.clone() else {
         return;
+    };
+    let seeds = connected_neighbours(nodes, removed, node);
+    if seeds.is_empty() {
+        return;
+    }
+    let mut members: Vec<PosKey> = Vec::new();
+    let mut seen: HashSet<PosKey> = HashSet::new();
+    for s in &seeds {
+        for k in connected_fluid_pipes(nodes, s) {
+            if seen.insert(k.clone()) {
+                members.push(k);
+            }
+        }
+    }
+    let left = spread_fluid(nodes, &members, &fid, node.fluid_mb);
+    if left > 0 {
+        pending.push(PendingFluid {
+            members,
+            fluid: fid,
+            mb: left,
+        });
     }
 }
 
@@ -489,10 +570,11 @@ pub fn network_fluid_id(nodes: &HashMap<PosKey, PipeNode>, preferred: &PosKey) -
     None
 }
 
-/// Place extracted fluid onto preferred if it still exists, else a pipe of the
-/// network connected to it (neighbours first). Never leaves that network and
-/// never mixes fluids. Allows overflow. Returns mB that could not be stored
-/// (caller must reverse the extract or hold it as pending).
+/// Place extracted fluid into the network connected to preferred (preferred
+/// first), spread over compatible pipes without exceeding the 4000 mB cap
+/// unless every compatible pipe is full. Never leaves that network and never
+/// mixes fluids. Returns mB that could not be stored (caller must reverse the
+/// extract or hold it as pending).
 #[must_use]
 pub fn home_extracted_fluid(
     nodes: &mut HashMap<PosKey, PipeNode>,
@@ -503,13 +585,8 @@ pub fn home_extracted_fluid(
     if amount <= 0 {
         return 0;
     }
-    let id = Some(fid.to_string());
-    for k in connected_fluid_pipes(nodes, preferred) {
-        if add_fluid(nodes, &k, id.clone(), amount) {
-            return 0;
-        }
-    }
-    amount
+    let pipes = connected_fluid_pipes(nodes, preferred);
+    spread_fluid(nodes, &pipes, fid, amount)
 }
 
 /// Take amount mB of fid off preferred, then the rest of its network. Returns
@@ -550,16 +627,25 @@ pub fn reserve_insert_fluid(
 /// settle_pending once a pipe of the same network ticks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingFluid {
-    /// Pipe position whose network owns the fluid (the leader at the time).
-    pub anchor: PosKey,
+    /// Member pipes of the network that owns the fluid, as of when it was held.
+    /// The entry matches a ticking network that contains any member still
+    /// present. Kept even when every member is gone, so a pipe placed back at a
+    /// member position can claim it.
+    pub members: Vec<PosKey>,
     /// Fluid id.
     pub fluid: String,
     /// Millibuckets held.
     pub mb: i64,
 }
 
-/// Retry holding buffers that belong to the network of current. What still
-/// cannot be homed stays in pending.
+fn is_fluid_pipe(nodes: &HashMap<PosKey, PipeNode>, k: &PosKey) -> bool {
+    nodes.get(k).is_some_and(|n| n.kind == PipeKind::Fluid)
+}
+
+/// Retry holding buffers that belong to the network of current: an entry
+/// matches when any of its member pipes is in that network. Members that no
+/// longer exist are pruned, but if none remain the recorded members are kept so
+/// the entry can still match later. What cannot be homed stays in pending.
 pub fn settle_pending(
     nodes: &mut HashMap<PosKey, PipeNode>,
     pending: &mut Vec<PendingFluid>,
@@ -568,17 +654,28 @@ pub fn settle_pending(
     if pending.is_empty() {
         return;
     }
-    let net: HashSet<PosKey> = connected_fluid_pipes(nodes, current).into_iter().collect();
+    let net = connected_fluid_pipes(nodes, current);
     if net.is_empty() {
         return;
     }
     for p in pending.iter_mut() {
-        let mine = p.anchor == *current
-            || connected_fluid_pipes(nodes, &p.anchor)
+        let alive: Vec<PosKey> = p
+            .members
+            .iter()
+            .filter(|m| is_fluid_pipe(nodes, m))
+            .cloned()
+            .collect();
+        if !alive.is_empty() {
+            p.members = alive;
+        }
+        if p.members.iter().any(|m| net.contains(m)) {
+            let target = p
+                .members
                 .iter()
-                .any(|k| net.contains(k));
-        if mine {
-            p.mb = home_extracted_fluid(nodes, current, &p.fluid, p.mb);
+                .find(|m| net.contains(m) && is_fluid_pipe(nodes, m))
+                .cloned()
+                .unwrap_or_else(|| current.clone());
+            p.mb = home_extracted_fluid(nodes, &target, &p.fluid, p.mb);
         }
     }
     pending.retain(|p| p.mb > 0);
@@ -1074,7 +1171,7 @@ mod tests {
         nodes.insert(a.clone(), na);
         nodes.insert(b.clone(), PipeNode::new(PipeKind::Fluid));
         let taken = nodes.remove(&a).unwrap();
-        salvage_fluid(&mut nodes, &a, &taken);
+        salvage_fluid(&mut nodes, &a, &taken, &mut Vec::new());
         assert_eq!(nodes[&b].fluid_mb, 900);
     }
 
@@ -1092,7 +1189,8 @@ mod tests {
         nodes.insert(a.clone(), na);
         nodes.insert(b.clone(), nb);
         let taken = nodes.remove(&a).unwrap();
-        salvage_fluid(&mut nodes, &a, &taken);
+        salvage_fluid(&mut nodes, &a, &taken, &mut Vec::new());
+        // spread: b was full and is the only pipe, so overflow is allowed
         assert_eq!(nodes[&b].fluid_mb, crate::fluid::PIPE_TANK_MB + 1500);
     }
 
@@ -1196,7 +1294,7 @@ mod tests {
         assert_eq!(reserved, 400);
         assert_eq!(nodes[&leader].fluid_mb, 600);
         let taken = nodes.remove(&leader).unwrap();
-        salvage_fluid(&mut nodes, &leader, &taken);
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
         assert_eq!(nodes[&other].fluid_mb, 600);
         assert_eq!(pipe_mb(&nodes), 600);
     }
@@ -1210,7 +1308,7 @@ mod tests {
         nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
         let reserved = reserve_insert_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
         let taken = nodes.remove(&leader).unwrap();
-        salvage_fluid(&mut nodes, &leader, &taken);
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
         let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, reserved);
         assert_eq!(leftover, 0);
         assert_eq!(nodes[&other].fluid_mb, 1000);
@@ -1225,7 +1323,7 @@ mod tests {
         nodes.insert(leader.clone(), water_pipe(1000));
         nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
         let taken = nodes.remove(&leader).unwrap();
-        salvage_fluid(&mut nodes, &leader, &taken);
+        salvage_fluid(&mut nodes, &leader, &taken, &mut Vec::new());
         let reserved = reserve_insert_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
         assert_eq!(reserved, 400);
         assert_eq!(nodes[&other].fluid_mb, 600);
@@ -1316,8 +1414,9 @@ mod tests {
         nodes.insert(other.clone(), lava);
         let rest = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
         assert_eq!(rest, 400);
+        // members recorded as hold_fluid does for a vanished leader
         let mut pending = vec![PendingFluid {
-            anchor: leader.clone(),
+            members: connected_fluid_pipes(&nodes, &leader),
             fluid: crate::fluid::WATER.into(),
             mb: rest,
         }];
@@ -1338,12 +1437,151 @@ mod tests {
         let mut nodes = HashMap::new();
         nodes.insert(far.clone(), PipeNode::new(PipeKind::Fluid));
         let mut pending = vec![PendingFluid {
-            anchor,
+            members: vec![anchor.clone()],
             fluid: crate::fluid::WATER.into(),
             mb: 300,
         }];
         settle_pending(&mut nodes, &mut pending, &far);
         assert_eq!(pending[0].mb, 300);
         assert_eq!(nodes[&far].fluid_mb, 0);
+    }
+
+    fn xs(x: i32) -> PosKey {
+        PosKey::new("w", x, 0, 0)
+    }
+
+    #[test]
+    fn pending_matches_distant_member_after_anchor_and_neighbours_gone() {
+        let mut nodes = HashMap::new();
+        for x in 0..5 {
+            nodes.insert(xs(x), PipeNode::new(PipeKind::Fluid));
+        }
+        let members = connected_fluid_pipes(&nodes, &xs(0));
+        assert_eq!(members.len(), 5);
+        let mut pending = vec![PendingFluid {
+            members,
+            fluid: crate::fluid::WATER.into(),
+            mb: 300,
+        }];
+        // anchor 0 and its only neighbour 1 are broken; 2..4 remain
+        for x in 0..2 {
+            nodes.remove(&xs(x));
+        }
+        settle_pending(&mut nodes, &mut pending, &xs(4));
+        assert!(pending.is_empty(), "distant member must still match");
+        assert_eq!(pipe_mb(&nodes), 300);
+        assert_eq!(nodes[&xs(2)].fluid_mb, 300);
+    }
+
+    #[test]
+    fn pending_kept_when_all_members_gone_and_not_given_to_new_network() {
+        let mut nodes = HashMap::new();
+        for x in 0..3 {
+            nodes.insert(xs(x), PipeNode::new(PipeKind::Fluid));
+        }
+        let members = connected_fluid_pipes(&nodes, &xs(0));
+        let mut pending = vec![PendingFluid {
+            members: members.clone(),
+            fluid: crate::fluid::WATER.into(),
+            mb: 300,
+        }];
+        for x in 0..3 {
+            nodes.remove(&xs(x));
+        }
+        // a different network built next to the old anchor
+        nodes.insert(PosKey::new("w", 0, 0, 1), PipeNode::new(PipeKind::Fluid));
+        settle_pending(&mut nodes, &mut pending, &PosKey::new("w", 0, 0, 1));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].members, members, "members kept while none exist");
+        assert_eq!(pipe_mb(&nodes), 0);
+        // a pipe placed back at a member position claims it
+        nodes.insert(xs(2), PipeNode::new(PipeKind::Fluid));
+        settle_pending(&mut nodes, &mut pending, &xs(2));
+        assert!(pending.is_empty());
+        assert_eq!(nodes[&xs(2)].fluid_mb, 300);
+    }
+
+    #[test]
+    fn salvage_respects_disabled_sides() {
+        let mut nodes = HashMap::new();
+        let mut a = water_pipe(900);
+        a.modes[5] = SideMode::Disabled; // east side of a towards b
+        nodes.insert(xs(0), a);
+        nodes.insert(xs(1), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&xs(0)).unwrap();
+        let mut pending = Vec::new();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut pending);
+        assert_eq!(nodes[&xs(1)].fluid_mb, 0);
+        assert!(pending.is_empty(), "no connected pipe: last pipe, dropped");
+
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(900));
+        let mut b = PipeNode::new(PipeKind::Fluid);
+        b.modes[4] = SideMode::Disabled; // west side of b facing a
+        nodes.insert(xs(1), b);
+        let taken = nodes.remove(&xs(0)).unwrap();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut pending);
+        assert_eq!(nodes[&xs(1)].fluid_mb, 0);
+    }
+
+    #[test]
+    fn salvage_skips_incompatible_neighbour_and_spreads_further() {
+        // a(leader) - b(lava) - c(empty): b cannot take water, c can
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(900));
+        let mut lava = PipeNode::new(PipeKind::Fluid);
+        lava.fluid_id = Some(crate::fluid::LAVA.into());
+        lava.fluid_mb = 100;
+        nodes.insert(xs(1), lava);
+        nodes.insert(xs(2), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&xs(0)).unwrap();
+        let mut pending = Vec::new();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut pending);
+        assert_eq!(nodes[&xs(2)].fluid_mb, 900);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn salvage_holds_fluid_when_connected_pipes_cannot_take_it() {
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(900));
+        let mut lava = PipeNode::new(PipeKind::Fluid);
+        lava.fluid_id = Some(crate::fluid::LAVA.into());
+        lava.fluid_mb = 100;
+        nodes.insert(xs(1), lava);
+        let taken = nodes.remove(&xs(0)).unwrap();
+        let mut pending = Vec::new();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut pending);
+        assert_eq!(nodes[&xs(1)].fluid_mb, 100);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].mb, 900);
+    }
+
+    #[test]
+    fn salvage_spreads_without_exceeding_cap() {
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(3000));
+        nodes.insert(xs(1), water_pipe(crate::fluid::PIPE_TANK_MB));
+        nodes.insert(xs(2), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&xs(0)).unwrap();
+        salvage_fluid(&mut nodes, &xs(0), &taken, &mut Vec::new());
+        assert_eq!(nodes[&xs(1)].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(nodes[&xs(2)].fluid_mb, 3000);
+    }
+
+    #[test]
+    fn home_spreads_and_overflows_only_when_all_full() {
+        let mut nodes = HashMap::new();
+        nodes.insert(xs(0), water_pipe(crate::fluid::PIPE_TANK_MB - 500));
+        nodes.insert(xs(1), PipeNode::new(PipeKind::Fluid));
+        let left = home_extracted_fluid(&mut nodes, &xs(0), crate::fluid::WATER, 1500);
+        assert_eq!(left, 0);
+        assert_eq!(nodes[&xs(0)].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(nodes[&xs(1)].fluid_mb, 1000);
+        // both full now-ish: fill rest, then overflow onto first
+        let left = home_extracted_fluid(&mut nodes, &xs(0), crate::fluid::WATER, 3000 + 700);
+        assert_eq!(left, 0);
+        assert_eq!(nodes[&xs(1)].fluid_mb, crate::fluid::PIPE_TANK_MB);
+        assert_eq!(nodes[&xs(0)].fluid_mb, crate::fluid::PIPE_TANK_MB + 700);
     }
 }

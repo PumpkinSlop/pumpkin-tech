@@ -71,32 +71,57 @@ pub fn item_16(color: [u8; 3]) -> Vec<u8> {
     encode(16, 16, &rgba)
 }
 
-/// Pipe core 16×16.
+/// Pipe body 16×16: opaque fill, dark rim, inner lip, lit left/top.
+///
+/// Original PumpkinSlop art. Mapped onto 6-wide cable elements with UV 0..16
+/// so the rim reads on the small faces. Pipez textures are ARR; this is not a copy.
 #[must_use]
 pub fn pipe_16(color: [u8; 3]) -> Vec<u8> {
-    let mut rgba = vec![0u8; 16 * 16 * 4];
+    encode(16, 16, &pipe_rgba(color))
+}
+
+fn pipe_rgba(color: [u8; 3]) -> [u8; 16 * 16 * 4] {
+    let mut rgba = [0u8; 16 * 16 * 4];
     for y in 0..16 {
         for x in 0..16 {
             let i = (y * 16 + x) * 4;
-            let in_core = (5..=10).contains(&x) && (5..=10).contains(&y);
-            let ring = (4..=11).contains(&x) && (4..=11).contains(&y);
+            let edge = x.min(15 - x).min(y.min(15 - y));
+            let cx = x as i32 - 8;
+            let cy = y as i32 - 8;
+            let bore = cx.abs().max(cy.abs());
             let [mut r, mut g, mut b] = color;
-            let mut a = 0u8;
-            if in_core {
-                a = 255;
-            } else if ring {
+            if edge == 0 {
+                r /= 3;
+                g /= 3;
+                b /= 3;
+            } else if edge == 1 {
+                r = r.saturating_sub(50);
+                g = g.saturating_sub(50);
+                b = b.saturating_sub(50);
+            } else if bore <= 2 {
+                r = r.saturating_sub(70);
+                g = g.saturating_sub(70);
+                b = b.saturating_sub(70);
+            } else if bore == 3 {
                 r /= 2;
                 g /= 2;
                 b /= 2;
-                a = 255;
+            } else if x <= 4 || y <= 4 {
+                r = r.saturating_add(40);
+                g = g.saturating_add(40);
+                b = b.saturating_add(28);
+            } else if x >= 11 || y >= 11 {
+                r = r.saturating_sub(28);
+                g = g.saturating_sub(28);
+                b = b.saturating_sub(28);
             }
             rgba[i] = r;
             rgba[i + 1] = g;
             rgba[i + 2] = b;
-            rgba[i + 3] = a;
+            rgba[i + 3] = 255;
         }
     }
-    encode(16, 16, &rgba)
+    rgba
 }
 
 /// RGBA PNG, 8-bit, uncompressed.
@@ -182,5 +207,19 @@ mod tests {
         let p = chest_16([0xC4, 0x7A, 0x3A], false);
         assert_eq!(&p[..8], b"\x89PNG\r\n\x1a\n");
         assert!(p.len() > 32);
+    }
+
+    #[test]
+    fn pipe_16_is_opaque_with_rim() {
+        let pix = pipe_rgba([0xE0, 0x40, 0x38]);
+        assert!(pix.chunks(4).all(|p| p[3] == 255), "no transparent padding");
+        let corner = [pix[0], pix[1], pix[2]];
+        let fill = {
+            let i = (8 * 16 + 5) * 4;
+            [pix[i], pix[i + 1], pix[i + 2]]
+        };
+        assert_ne!(corner, fill, "rim darker than body");
+        let p = pipe_16([0xE0, 0x40, 0x38]);
+        assert_eq!(&p[..8], b"\x89PNG\r\n\x1a\n");
     }
 }

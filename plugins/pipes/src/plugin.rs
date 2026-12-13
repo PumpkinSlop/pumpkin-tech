@@ -43,7 +43,8 @@ use tech_common::ipc::{
 use tech_common::pf;
 use tech_common::pipe::{
     self, ITEMS, NBT_FIELD, Network, PipeKind, PipeNode, RedstoneMode, SideMode, apply_upgrade,
-    index_of, rebuild, salvage_fluid, settle_tanks, side_name,
+    home_extracted_fluid, index_of, network_fluid_id, rebuild, reserve_insert_fluid, salvage_fluid,
+    settle_tanks, side_name,
 };
 use tech_common::pos::PosKey;
 use tech_common::redstone;
@@ -414,6 +415,9 @@ fn extract_enabled(world: &World, pipe: &PosKey) -> bool {
         let mode = st.pipes.get(pipe).map(|n| n.redstone).unwrap_or_default();
         (mode, st.powered.get(pipe).copied())
     });
+    if mode == RedstoneMode::Ignore {
+        return true;
+    }
     let powered = cached.unwrap_or_else(|| {
         let p = redstone::is_powered(world, bp(pipe));
         STATE.with(|s| {
@@ -775,7 +779,15 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         let pos = ev.position;
         let key = key_of(&ev.target_world, pos);
         restore(&ev.target_world, pos, &key, kind);
-        refresh_power(&ev.target_world, pos, &key);
+        let needs_power = STATE.with(|s| {
+            s.borrow()
+                .pipes
+                .get(&key)
+                .is_some_and(|n| n.redstone != RedstoneMode::Ignore)
+        });
+        if needs_power {
+            refresh_power(&ev.target_world, pos, &key);
+        }
         rebuild_if_dirty();
         let leader = STATE.with(|s| {
             let st = s.borrow();
@@ -1088,24 +1100,12 @@ async fn set_cauldron(world: &World, pos: BlockPos, name: &str, level: i32) {
     }
 }
 
-fn add_leader_fluid(leader: &PosKey, fid: &str, took: i64) {
-    STATE.with(|s| {
-        if let Some(n) = s.borrow_mut().pipes.get_mut(leader) {
-            n.fluid_id = Some(fid.to_string());
-            n.fluid_mb += took;
-        }
-    });
+fn home_fluid(leader: &PosKey, fid: &str, amount: i64) -> i64 {
+    STATE.with(|s| home_extracted_fluid(&mut s.borrow_mut().pipes, leader, fid, amount))
 }
 
-fn take_leader_fluid(leader: &PosKey, used: i64) {
-    STATE.with(|s| {
-        if let Some(n) = s.borrow_mut().pipes.get_mut(leader) {
-            n.fluid_mb = (n.fluid_mb - used).max(0);
-            if n.fluid_mb == 0 {
-                n.fluid_id = None;
-            }
-        }
-    });
+fn reserve_fluid(leader: &PosKey, fid: &str, amount: i64) -> i64 {
+    STATE.with(|s| reserve_insert_fluid(&mut s.borrow_mut().pipes, leader, fid, amount))
 }
 
 fn leader_room_for(leader: &PosKey, fid: &str) -> i64 {
@@ -1149,7 +1149,13 @@ async fn tick_fluids(
                 continue;
             };
             set_cauldron(world, at, new_block, new_level).await;
-            add_leader_fluid(leader, fid, took);
+            let leftover = home_fluid(leader, fid, took);
+            if leftover > 0 {
+                let (name, level) = cauldron_level(world, at);
+                if let Some((nb, nl, _)) = fluid::insert_cauldron(&name, level, fid, leftover) {
+                    set_cauldron(world, at, nb, nl).await;
+                }
+            }
             continue;
         }
         if world.get_block_state(at).is_air {
@@ -1172,23 +1178,22 @@ async fn tick_fluids(
         if sim.amount <= 0 || !node_allows(&ex.pipe, &sim.fluid) {
             continue;
         }
-        if leader_room_for(leader, &sim.fluid) < sim.amount.min(want) {
-            continue;
-        }
         let Ok(got) = tanks::extract_at(&uuid, at, Some(&sim.fluid), want, false).await else {
             continue;
         };
         if got.amount > 0 {
-            add_leader_fluid(leader, &got.fluid, got.amount);
+            let leftover = home_fluid(leader, &got.fluid, got.amount);
+            if leftover > 0 {
+                let _ = tanks::insert_at(&uuid, at, &got.fluid, leftover, false).await;
+            }
         }
     }
-    let (fid, mut left) = STATE.with(|s| {
-        s.borrow()
-            .pipes
-            .get(leader)
-            .map_or((None, 0), |n| (n.fluid_id.clone(), n.fluid_mb.min(rate)))
-    });
+    let fid = STATE.with(|s| network_fluid_id(&s.borrow().pipes, leader));
     let Some(fid) = fid else { return };
+    let mut left = reserve_fluid(leader, &fid, rate);
+    if left <= 0 {
+        return;
+    }
     for ins in inserts {
         if left <= 0 {
             break;
@@ -1204,19 +1209,18 @@ async fn tick_fluids(
         if let Some((nb, nl, used)) = fluid::insert_cauldron(&name, level, &fid, left) {
             set_cauldron(world, at, nb, nl).await;
             left -= used;
-            take_leader_fluid(leader, used);
             continue;
         }
         if world.get_block_state(at).is_air {
             continue;
         }
-        let Ok(used) = tanks::insert_at(&uuid, at, &fid, left, false).await else {
-            continue;
-        };
-        if used > 0 {
-            left -= used;
-            take_leader_fluid(leader, used);
+        match tanks::insert_at(&uuid, at, &fid, left, false).await {
+            Ok(used) if used > 0 => left -= used,
+            _ => {}
         }
+    }
+    if left > 0 {
+        let _ = home_fluid(leader, &fid, left);
     }
 }
 

@@ -431,6 +431,118 @@ pub fn salvage_fluid(nodes: &mut HashMap<PosKey, PipeNode>, removed: &PosKey, no
     }
 }
 
+fn fluid_pipe_order<'a>(
+    nodes: &'a HashMap<PosKey, PipeNode>,
+    preferred: &PosKey,
+) -> Vec<&'a PosKey> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |k: &'a PosKey| {
+        if k.world != preferred.world {
+            return;
+        }
+        if !nodes.get(k).is_some_and(|n| n.kind == PipeKind::Fluid) {
+            return;
+        }
+        if seen.insert(k) {
+            out.push(k);
+        }
+    };
+    if let Some(k) = nodes.get_key_value(preferred).map(|(k, _)| k) {
+        push(k);
+    }
+    for side in 0..6 {
+        let npos = preferred.neighbour(side);
+        if let Some(k) = nodes.get_key_value(&npos).map(|(k, _)| k) {
+            push(k);
+        }
+    }
+    let mut rest: Vec<&PosKey> = nodes
+        .keys()
+        .filter(|k| k.world == preferred.world)
+        .collect();
+    rest.sort_by(|a, b| a.x.cmp(&b.x).then(a.y.cmp(&b.y)).then(a.z.cmp(&b.z)));
+    for k in rest {
+        push(k);
+    }
+    out
+}
+
+/// Fluid id stored on `preferred` or a remaining same-world fluid pipe.
+#[must_use]
+pub fn network_fluid_id(nodes: &HashMap<PosKey, PipeNode>, preferred: &PosKey) -> Option<String> {
+    for k in fluid_pipe_order(nodes, preferred) {
+        if let Some(id) = nodes.get(k).and_then(|n| n.fluid_id.clone()) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Place extracted fluid onto `preferred` if it still exists, else a remaining
+/// same-world fluid pipe (neighbour first, same order as salvage). Allows overflow.
+/// Returns mB that could not be stored (caller must reverse the extract).
+#[must_use]
+pub fn home_extracted_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    preferred: &PosKey,
+    fid: &str,
+    amount: i64,
+) -> i64 {
+    if amount <= 0 {
+        return 0;
+    }
+    let id = Some(fid.to_string());
+    let order: Vec<PosKey> = fluid_pipe_order(nodes, preferred)
+        .into_iter()
+        .cloned()
+        .collect();
+    for k in order {
+        if add_fluid(nodes, &k, id.clone(), amount) {
+            return 0;
+        }
+    }
+    amount
+}
+
+/// Take `amount` mB of `fid` off `preferred`, then neighbours / same-world fluid
+/// pipes. Returns how much was reserved. Call **before** an insert IPC; refund
+/// unused mB with [`home_extracted_fluid`].
+#[must_use]
+pub fn reserve_insert_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    preferred: &PosKey,
+    fid: &str,
+    amount: i64,
+) -> i64 {
+    if amount <= 0 {
+        return 0;
+    }
+    let order: Vec<PosKey> = fluid_pipe_order(nodes, preferred)
+        .into_iter()
+        .cloned()
+        .collect();
+    let mut got = 0i64;
+    for k in order {
+        if got >= amount {
+            break;
+        }
+        let Some(node) = nodes.get_mut(&k) else {
+            continue;
+        };
+        if node.kind != PipeKind::Fluid || node.fluid_id.as_deref() != Some(fid) {
+            continue;
+        }
+        let take = (amount - got).min(node.fluid_mb);
+        node.fluid_mb -= take;
+        if node.fluid_mb == 0 {
+            node.fluid_id = None;
+        }
+        got += take;
+    }
+    got
+}
+
 /// Rehome fluid tanks after a rebuild: carry into the new leader, split
 /// proportionally when a network splits.
 pub fn settle_tanks(nodes: &mut HashMap<PosKey, PipeNode>, old: &[Network], new: &[Network]) {
@@ -980,5 +1092,105 @@ mod tests {
         settle_tanks(&mut nodes, &old, &new);
         let total: i64 = nodes.values().map(|n| n.fluid_mb).sum();
         assert_eq!(total, crate::fluid::PIPE_TANK_MB * 2);
+    }
+
+    fn pipe_mb(nodes: &HashMap<PosKey, PipeNode>) -> i64 {
+        nodes.values().map(|n| n.fluid_mb).sum()
+    }
+
+    #[test]
+    fn home_extracted_when_leader_vanishes_goes_to_neighbour() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(other.clone(), water_pipe(900));
+        let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 500);
+        assert_eq!(leftover, 0);
+        assert_eq!(nodes[&other].fluid_mb, 1400);
+        assert_eq!(pipe_mb(&nodes), 1400);
+    }
+
+    #[test]
+    fn home_extracted_onto_present_leader() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), PipeNode::new(PipeKind::Fluid));
+        let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 250);
+        assert_eq!(leftover, 0);
+        assert_eq!(nodes[&leader].fluid_mb, 250);
+        assert_eq!(
+            nodes[&leader].fluid_id.as_deref(),
+            Some(crate::fluid::WATER)
+        );
+    }
+
+    #[test]
+    fn home_extracted_leftover_when_no_pipes_remain() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let leftover = home_extracted_fluid(&mut HashMap::new(), &leader, crate::fluid::WATER, 500);
+        assert_eq!(leftover, 500);
+    }
+
+    #[test]
+    fn home_extracted_leftover_when_remaining_pipe_has_other_fluid() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        let mut lava = PipeNode::new(PipeKind::Fluid);
+        lava.fluid_id = Some(crate::fluid::LAVA.into());
+        lava.fluid_mb = 100;
+        nodes.insert(other, lava);
+        let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, 500);
+        assert_eq!(leftover, 500);
+    }
+
+    #[test]
+    fn reserve_then_leader_vanishes_successful_insert_does_not_dup() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(1000));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        let reserved = reserve_insert_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
+        assert_eq!(reserved, 400);
+        assert_eq!(nodes[&leader].fluid_mb, 600);
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken);
+        assert_eq!(nodes[&other].fluid_mb, 600);
+        assert_eq!(pipe_mb(&nodes), 600);
+    }
+
+    #[test]
+    fn reserve_then_leader_vanishes_failed_insert_refunds() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(1000));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        let reserved = reserve_insert_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken);
+        let leftover = home_extracted_fluid(&mut nodes, &leader, crate::fluid::WATER, reserved);
+        assert_eq!(leftover, 0);
+        assert_eq!(nodes[&other].fluid_mb, 1000);
+        assert_eq!(pipe_mb(&nodes), 1000);
+    }
+
+    #[test]
+    fn reserve_after_leader_vanished_takes_from_salvage_target() {
+        let leader = PosKey::new("w", 0, 0, 0);
+        let other = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(leader.clone(), water_pipe(1000));
+        nodes.insert(other.clone(), PipeNode::new(PipeKind::Fluid));
+        let taken = nodes.remove(&leader).unwrap();
+        salvage_fluid(&mut nodes, &leader, &taken);
+        let reserved = reserve_insert_fluid(&mut nodes, &leader, crate::fluid::WATER, 400);
+        assert_eq!(reserved, 400);
+        assert_eq!(nodes[&other].fluid_mb, 600);
+        assert_eq!(
+            network_fluid_id(&nodes, &leader).as_deref(),
+            Some(crate::fluid::WATER)
+        );
     }
 }

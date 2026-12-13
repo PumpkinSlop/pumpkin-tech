@@ -1,0 +1,19 @@
+//! Shared helpers for PumpkinSlop tech plugins.
+//!
+//! This crate is public. It does **not** git-depend on private `PumpkinSlop/modkit`.
+//! Energy IPC copies the published `modkit-energy.*` JSON contract used by
+//! jack-o-storage (`pf.rs`). Plugin globals use [`global_state!`] (real globals
+//! on `wasm32-wasip3`; `thread_local!` is wrong there).
+
+#![deny(missing_docs)]
+
+#[macro_use]
+pub mod global;
+pub mod chest;
+pub mod filter;
+pub mod ipc;
+pub mod nbt;
+pub mod pf;
+pub mod png;
+pub mod pos;
+pub mod stack;

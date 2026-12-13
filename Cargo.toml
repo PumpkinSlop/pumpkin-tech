@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/tech-common", "plugins/iron-chests"]
-default-members = ["crates/tech-common", "plugins/iron-chests"]
+members = ["crates/tech-common", "plugins/iron-chests", "plugins/pipes"]
+default-members = ["crates/tech-common", "plugins/iron-chests", "plugins/pipes"]
 
 [workspace.package]
 version = "0.1.0"

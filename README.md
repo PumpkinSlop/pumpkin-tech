@@ -19,16 +19,26 @@ Tiers (registration order, append-only): copper (45), iron (54), gold (81), diam
 
 Hoppers cannot feed plugin blocks. Item pipes (`pipez`) insert/extract through `ironchests.inv.*` IPC.
 
+## Pipes
+
+Item, fluid, and energy pipes. Wrench a face: disabled → connected → extract → insert. Sneak-right-click (or a filter item) opens the 9-slot filter GUI. Speed / stack / energy upgrades right-click onto a pipe.
+
+- **Item** — vanilla containers + Iron Chests (`ironchests.inv.*`). Connected sides insert; wrench Extract on the source.
+- **Fluid** — cauldrons only (`water_cauldron` / `lava_cauldron` / empty `cauldron`). Leader holds a 4-bucket tank.
+- **Energy** — `modkit-energy` IPC. Wrench Extract toward a buffer (Stirling Dynamo) and Insert toward a receiver (JOS Controller). Connected is not enough (avoids probing every stone neighbour).
+
+Networks are BFS-cached; only the leader pipe (min position) transfers each tick. `/pipez kit` (op 2).
+
 ## Build
 
 Rust **1.100.1**, target **wasm32-wasip3**.
 
 ```
 cargo test --workspace
-cargo build -p iron-chests --release --target wasm32-wasip3
+cargo build -p iron-chests -p pipes --release --target wasm32-wasip3
 ```
 
-Outputs: `target/wasm32-wasip3/release/iron_chests.wasm`.
+Outputs: `target/wasm32-wasip3/release/iron_chests.wasm`, `pipes.wasm`.
 
 ## Deploy
 
@@ -37,9 +47,9 @@ Copy the `.wasm` into the server plugin folder. Resource packs are built by the 
 | Plugin | Depends on (load beside it) |
 | --- | --- |
 | `iron_chests.wasm` | none |
-| `pipes.wasm` (later PR) | `iron_chests.wasm`, `modkit-energy.wasm` |
+| `pipes.wasm` | `iron_chests.wasm`, `modkit-energy.wasm` |
 
-`modkit-energy.wasm` comes from private PumpkinSlop/modkit (`plugins/modkit-energy`). Energy pipes need it; Iron Chests do not.
+`modkit-energy.wasm` comes from private PumpkinSlop/modkit (`plugins/modkit-energy`). Energy pipes need it; Iron Chests do not. Load order: `modkit-energy` → `iron_chests` → `pipes`.
 
 ## Docs
 

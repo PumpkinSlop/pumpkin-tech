@@ -11,11 +11,15 @@ machines). This is host-side (`API_GAPS` / PARITY **C1**). Do not invent a new f
 | Player | Iron Chest | GUI (click / shift-click) |
 | Vanilla chest | Iron Chest | Wood-to-tier upgrade item (copies stacks, id+count) |
 | Iron Chest | Iron Chest | Upgrade in place (keeps stacks) |
+| Vanilla container | Vanilla container / Iron Chest | Item pipe (Extract on source, Connected/Insert on dest) |
+| Iron Chest | Vanilla container / Iron Chest | Item pipe + `ironchests.inv.*` |
+| Water/lava cauldron | Cauldron | Fluid pipe (Extract / Insert) |
 | Stirling Dynamo | Neighbouring `modkit-energy` buffer | Dynamo `push_to_neighbours` (Jack O'Storage Controller is a receiver) |
+| Stirling Dynamo (or any PF buffer) | Distant receiver | Energy pipe: Extract on source, **Insert** on dest |
 
-## Item pipes (next plugin)
+## Item pipes
 
-Item pipes in `plugins/pipes` must move items between:
+Item pipes in `plugins/pipes` move items between:
 
 1. **Vanilla containers** — `World::get_block_entity` → `Chest` / `Hopper` / `Furnace` / `Barrel` /
    `Dispenser` / `Dropper` / `ShulkerBox` inventories (same pattern as jos importer/exporter).
@@ -23,10 +27,13 @@ Item pipes in `plugins/pipes` must move items between:
    Envelope: `{ "v": 1, "route": "...", "body": ... }` like `modkit-energy`.
    World key is `World::get_uuid()` (hyphenated), same as energy.
 
+Air neighbours are skipped (no IPC). Iron Chest IPC only runs when `block_name` starts with
+`ironchests:`.
+
 Pipes list `ironchests` in `metadata.dependencies` so the chest plugin is loaded first. A missing
 route is a no-op (not a crash).
 
-## Energy pipes (next plugin)
+## Energy pipes
 
 Energy pipes move PF between **existing** `modkit-energy` buffers (extract + insert). They do not
 own a buffer on the pipe block.
@@ -34,7 +41,7 @@ own a buffer on the pipe block.
 - Stirling Dynamo (`pumpkin_dynamics`) already **pushes** into neighbouring receivers.
 - Jack O'Storage Controller **receives** (`max_insert = capacity`).
 - Pipes are for **distance**: wrench a side to Extract on the dynamo (or any buffer) and Insert on
-  the Controller.
+  the Controller. Connected-only sides do not probe energy (cheap tick).
 
 Deploy `modkit-energy.wasm` next to `pipes.wasm`. Iron Chests do not need it.
 
@@ -60,5 +67,6 @@ does nothing (C1) — use item pipes into the chest, or a vanilla chest as the j
 
 ## Fluids
 
-No host fluid handler. Fluid pipes (later) only talk to **cauldrons** (`water_cauldron`,
-`lava_cauldron`, empty `cauldron`). Machine tanks are **blocked-by-platform**.
+No host fluid handler. Fluid pipes only talk to **cauldrons** (`water_cauldron`,
+`lava_cauldron`, empty `cauldron`). Partial water uses `resolve-block-state` + `level`.
+Machine tanks are **blocked-by-platform**.

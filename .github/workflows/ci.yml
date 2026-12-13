@@ -27,4 +27,4 @@ jobs:
       - name: Test (native)
         run: cargo test --workspace
       - name: WASM plugins
-        run: cargo build -p iron-chests --target wasm32-wasip3 --release
+        run: cargo build -p iron-chests -p pipes --target wasm32-wasip3 --release

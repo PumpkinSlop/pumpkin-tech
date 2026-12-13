@@ -160,12 +160,6 @@ impl Tier {
         }
     }
 
-    /// Crystal does not occlude (see-through).
-    #[must_use]
-    pub const fn occludes(self) -> bool {
-        !matches!(self, Self::Crystal)
-    }
-
     /// Parse a block id or path.
     #[must_use]
     pub fn parse(id: &str) -> Option<Self> {
@@ -510,6 +504,44 @@ pub const RECIPES: &[Shaped] = &[
     ),
 ];
 
+/// Horizontal facing values, **registration order**. Do not reorder.
+pub const FACINGS: [&str; 4] = ["north", "south", "east", "west"];
+
+/// Lid blockstate property (appended after `facing`).
+pub const OPEN_PROP: &str = "open";
+
+/// Offset of `facing` then `open` (last property changes fastest).
+///
+/// Host bool packing: `true` is 0, `false` is 1. Default `open=false` is therefore
+/// offset `facing*2+1`. Placement must list `open=false` in `default_state`.
+#[must_use]
+pub const fn state_offset(facing: usize, open: bool) -> u32 {
+    let facing = (facing as u32) % 4;
+    let open = if open { 0 } else { 1 };
+    facing * 2 + open
+}
+
+/// Facing index from a chest state offset.
+#[must_use]
+pub const fn facing_from_offset(offset: u32) -> usize {
+    ((offset / 2) % 4) as usize
+}
+
+/// Whether `open` is true on a chest state offset. Missing / unknown → closed.
+#[must_use]
+pub fn open_from_props<'a>(props: impl IntoIterator<Item = &'a (String, String)>) -> bool {
+    props
+        .into_iter()
+        .find(|(k, _)| k == OPEN_PROP)
+        .is_some_and(|(_, v)| v == "true")
+}
+
+/// Lid should be open while at least one viewer remains.
+#[must_use]
+pub const fn lid_open(viewer_count: usize) -> bool {
+    viewer_count > 0
+}
+
 /// Slot range of `page` (0-based) for a paged chest.
 #[must_use]
 pub fn page_range(tier: Tier, page: usize) -> (usize, usize) {
@@ -607,6 +639,33 @@ mod tests {
     fn consume_one_count_clears_last_item() {
         assert_eq!(consume_one_count(1), None);
         assert_eq!(consume_one_count(4), Some(3));
+    }
+
+    #[test]
+    fn open_defaults_closed_and_packs_after_facing() {
+        assert_eq!(state_offset(0, false), 1, "north closed");
+        assert_eq!(state_offset(0, true), 0, "north open (bool true is first)");
+        assert_eq!(state_offset(1, false), 3);
+        assert_eq!(facing_from_offset(3), 1);
+        assert!(!lid_open(0));
+        assert!(lid_open(1));
+        let closed = vec![("facing".into(), "north".into())];
+        assert!(
+            !open_from_props(&closed),
+            "old states without open load closed"
+        );
+        let open = vec![
+            ("facing".into(), "west".into()),
+            ("open".into(), "true".into()),
+        ];
+        assert!(open_from_props(&open));
+    }
+
+    #[test]
+    fn saved_json_without_open_still_loads() {
+        let v: Saved = serde_json::from_str(r#"{"tier":"iron_chest","slots":[]}"#).unwrap();
+        assert_eq!(v.tier, "iron_chest");
+        assert!(v.slots.is_empty());
     }
 
     #[test]

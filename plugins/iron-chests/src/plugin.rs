@@ -7,7 +7,8 @@ use pumpkin_plugin_api::commands::CommandHandler;
 use pumpkin_plugin_api::data_components::DataComponent;
 use pumpkin_plugin_api::events::{
     BlockBreakEvent, BlockPlaceEvent, EventHandler, EventRef, InventoryClickEvent,
-    InventoryCloseEvent, PlayerInteractEvent, PlayerJoinEvent, PluginBlockEntityTickEvent,
+    InventoryCloseEvent, PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent,
+    PluginBlockEntityTickEvent,
 };
 use pumpkin_plugin_api::gui::Gui;
 use pumpkin_plugin_api::host::block_content::{
@@ -34,7 +35,8 @@ use pumpkin_plugin_api::{
     events_wit::InteractAction,
 };
 use tech_common::chest::{
-    self, NBT_FIELD, PAGE_CONTROL_SLOT, PAGE_SLOTS, Saved, Tier, UPGRADES, Upgrade, page_range,
+    self, FACINGS, NBT_FIELD, OPEN_PROP, PAGE_CONTROL_SLOT, PAGE_SLOTS, Saved, Tier, UPGRADES,
+    Upgrade, lid_open, open_from_props, page_range, state_offset,
 };
 use tech_common::host;
 use tech_common::ipc::{
@@ -46,7 +48,6 @@ use tech_common::{global_state, nbt};
 
 use crate::pack;
 
-const FACINGS: [&str; 4] = ["north", "south", "east", "west"];
 const OPEN_DEDUPE: std::time::Duration = std::time::Duration::from_millis(400);
 
 #[derive(Clone, Copy)]
@@ -161,6 +162,11 @@ impl Plugin for IronChestsPlugin {
             false,
         );
         context.register_event_handler::<PlayerJoinEvent, _>(OnJoin, EventPriority::Normal, false);
+        context.register_event_handler::<PlayerLeaveEvent, _>(
+            OnLeave,
+            EventPriority::Normal,
+            false,
+        );
         let kit = Command::new(&["ironchests".to_string()], "Iron Chests")
             .then(CommandNode::literal("kit").execute(KitCmd));
         if let Err(e) = context.register_permission(&pumpkin_plugin_api::permission::Permission {
@@ -257,23 +263,77 @@ fn key_of(world: &World, pos: BlockPos) -> PosKey {
     PosKey::new(world_key(world), pos.x, pos.y, pos.z)
 }
 
+fn pos_of(key: &PosKey) -> BlockPos {
+    BlockPos {
+        x: key.x,
+        y: key.y,
+        z: key.z,
+    }
+}
+
+fn viewers_of(st: &State, key: &PosKey) -> usize {
+    st.sessions.values().filter(|s| s.key == *key).count()
+}
+
+fn is_open(world: &World, pos: BlockPos) -> bool {
+    open_from_props(&world.get_block_state(pos).properties)
+}
+
+async fn set_lid(world: &World, key: &PosKey, open: bool) {
+    if world_key(world) != key.world {
+        return;
+    }
+    let pos = pos_of(key);
+    let Some(tier) = tier_at(world, pos) else {
+        return;
+    };
+    let facing = facing_index(world, pos);
+    let Some(ids) = STATE.with(|s| s.borrow().blocks.get(tier.path()).copied()) else {
+        return;
+    };
+    let id = ids.base + state_offset(facing, open);
+    if u32::from(world.get_block_state_id(pos)) == id {
+        return;
+    }
+    world
+        .set_block_state(pos, id as u16, BlockFlags::NOTIFY_LISTENERS)
+        .await;
+}
+
+async fn sync_lid(world: &World, key: &PosKey) {
+    let want = STATE.with(|s| lid_open(viewers_of(&s.borrow(), key)));
+    set_lid(world, key, want).await;
+}
+
 fn definition(tier: Tier) -> BlockDefinition {
     BlockDefinition {
         key: tier.block_id().into(),
-        properties: vec![BlockProperty {
-            name: "facing".into(),
-            kind: PropertyKind::Enumeration(FACINGS.iter().map(|f| (*f).into()).collect()),
-        }],
-        default_state: vec![PropertyValue {
-            name: "facing".into(),
-            value: "north".into(),
-        }],
+        properties: vec![
+            BlockProperty {
+                name: "facing".into(),
+                kind: PropertyKind::Enumeration(FACINGS.iter().map(|f| (*f).into()).collect()),
+            },
+            BlockProperty {
+                name: OPEN_PROP.into(),
+                kind: PropertyKind::Boolean,
+            },
+        ],
+        default_state: vec![
+            PropertyValue {
+                name: "facing".into(),
+                value: "north".into(),
+            },
+            PropertyValue {
+                name: OPEN_PROP.into(),
+                value: "false".into(),
+            },
+        ],
         hardness: tier.strength().0,
         blast_resistance: tier.strength().1,
         requires_correct_tool: false,
         sound_type: tier.sound().into(),
         luminance: 0,
-        can_occlude: tier.occludes(),
+        can_occlude: false,
         replaceable: false,
         map_color: 0,
         collision_shape: BlockShape::FullCube,
@@ -435,7 +495,11 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
             track(&ev.target_world, ev.block_pos, tier);
             restore_saved(&ev.target_world, ev.block_pos, &key);
         }
-        let removed = STATE.with(|s| s.borrow_mut().chests.remove(&key));
+        let removed = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.sessions.retain(|_, sess| sess.key != key);
+            st.chests.remove(&key)
+        });
         // Always drop contents. Creative / SKIP_DROPS still deletes the block
         // entity; never throw the inventory away.
         if let Some(chest) = removed {
@@ -554,7 +618,8 @@ async fn place_tier(world: &World, pos: BlockPos, tier: Tier, facing: usize) -> 
     let Some(ids) = STATE.with(|s| s.borrow().blocks.get(tier.path()).copied()) else {
         return false;
     };
-    let id = ids.base + (facing as u32 % 4);
+    let open = is_open(world, pos);
+    let id = ids.base + state_offset(facing, open);
     world
         .set_block_state(
             pos,
@@ -696,11 +761,20 @@ async fn open_screen(player: &Player, key: PosKey, tier: Tier) {
     render(&inv, &key).await;
     let screen_id = player.open_gui(gui).await;
     let id = player.get_id();
-    STATE.with(|s| {
-        s.borrow_mut()
-            .sessions
-            .insert((id.high, id.low, screen_id), Session { key, inv });
+    let first = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.sessions.insert(
+            (id.high, id.low, screen_id),
+            Session {
+                key: key.clone(),
+                inv,
+            },
+        );
+        viewers_of(&st, &key) == 1
     });
+    if first {
+        set_lid(&player.get_world(), &key, true).await;
+    }
     player.get_inventory().sync();
 }
 
@@ -1025,11 +1099,38 @@ impl EventHandler<InventoryCloseEvent> for OnClose {
     async fn handle(&self, _server: Server, event: EventRef<'_, InventoryCloseEvent>) {
         let Ok(ev) = event.get() else { return };
         let id = ev.player.get_id();
-        STATE.with(|s| {
+        let key = STATE.with(|s| {
             s.borrow_mut()
                 .sessions
-                .remove(&(id.high, id.low, ev.screen_id));
+                .remove(&(id.high, id.low, ev.screen_id))
+                .map(|sess| sess.key)
         });
+        if let Some(key) = key {
+            sync_lid(&ev.player.get_world(), &key).await;
+        }
+    }
+}
+
+struct OnLeave;
+impl EventHandler<PlayerLeaveEvent> for OnLeave {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(ev) = event.get() else { return };
+        let id = ev.player.get_id();
+        let keys = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let keys: Vec<PosKey> = st
+                .sessions
+                .iter()
+                .filter(|(k, _)| k.0 == id.high && k.1 == id.low)
+                .map(|(_, sess)| sess.key.clone())
+                .collect();
+            st.sessions.retain(|k, _| k.0 != id.high || k.1 != id.low);
+            keys
+        });
+        let world = ev.player.get_world();
+        for key in keys {
+            sync_lid(&world, &key).await;
+        }
     }
 }
 
@@ -1047,6 +1148,10 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         let key = key_of(&ev.target_world, pos);
         track(&ev.target_world, pos, tier);
         restore_saved(&ev.target_world, pos, &key);
+        if is_open(&ev.target_world, pos) != STATE.with(|s| lid_open(viewers_of(&s.borrow(), &key)))
+        {
+            sync_lid(&ev.target_world, &key).await;
+        }
         let to_save = STATE.with(|s| {
             let mut st = s.borrow_mut();
             let c = st.chests.get_mut(&key)?;
@@ -1144,6 +1249,18 @@ pumpkin_plugin_api::register_plugin!(IronChestsPlugin);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chests_do_not_occlude_and_append_open() {
+        let d = definition(Tier::Iron);
+        assert!(!d.can_occlude, "inset chest must not cull neighbour faces");
+        assert_eq!(d.properties[0].name, "facing");
+        assert_eq!(d.properties[1].name, OPEN_PROP);
+        assert_eq!(d.default_state[1].name, OPEN_PROP);
+        assert_eq!(d.default_state[1].value, "false");
+        assert!(matches!(d.collision_shape, BlockShape::FullCube));
+        assert!(!definition(Tier::Crystal).can_occlude);
+    }
 
     #[test]
     fn new_chest_is_unrestored() {

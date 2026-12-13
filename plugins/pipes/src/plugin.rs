@@ -35,6 +35,7 @@ use pumpkin_plugin_api::{
 use serde::{Deserialize, Serialize};
 use tech_common::filter::{self, FilterMode};
 use tech_common::fluid;
+use tech_common::host;
 use tech_common::ipc::{
     IRONCHESTS_PLUGIN, InvAt, InvExtract, InvInsert, InvPeek, decode_ok, encode_request,
 };
@@ -148,7 +149,8 @@ impl Plugin for PipesPlugin {
             EventPriority::High,
             true,
         );
-        context.register_event_handler::<BlockBreakEvent, _>(OnBreak, EventPriority::High, true);
+        // Lowest runs last (fork: Highest first). Teams/protect cancel at High.
+        context.register_event_handler::<BlockBreakEvent, _>(OnBreak, EventPriority::Lowest, true);
         context.register_event_handler::<InventoryClickEvent, _>(
             OnClick,
             EventPriority::High,
@@ -417,6 +419,9 @@ struct OnBreak;
 impl EventHandler<BlockBreakEvent> for OnBreak {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockBreakEvent>) {
         let Ok(ev) = event.get() else { return };
+        if !host::break_committed(ev.cancelled) {
+            return;
+        }
         let key = key_of(&ev.target_world, ev.block_pos);
         if let Some(kind) =
             kind_at(&ev.target_world, ev.block_pos).or_else(|| PipeKind::parse(&ev.block))

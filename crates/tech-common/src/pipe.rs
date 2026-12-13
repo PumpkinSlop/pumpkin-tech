@@ -357,7 +357,8 @@ pub fn salvage_fluid(nodes: &mut HashMap<PosKey, PipeNode>, removed: &PosKey, no
         if other.fluid_id.is_none() {
             other.fluid_id = node.fluid_id.clone();
         }
-        other.fluid_mb = (other.fluid_mb + node.fluid_mb).min(crate::fluid::PIPE_TANK_MB);
+        // May exceed PIPE_TANK_MB; draining inserts pull it back down.
+        other.fluid_mb += node.fluid_mb;
         return;
     }
 }
@@ -443,17 +444,57 @@ fn put_leader_tank(
     id: Option<String>,
     mb: i64,
 ) {
-    let mb = mb.clamp(0, crate::fluid::PIPE_TANK_MB);
-    let Some(leader) = nets.get(i).and_then(|n| n.pipes.first()) else {
+    let mb = mb.max(0);
+    if mb == 0 {
         return;
-    };
-    let Some(node) = nodes.get_mut(leader) else {
-        return;
-    };
-    if mb > 0 {
-        node.fluid_id = id;
-        node.fluid_mb = mb;
     }
+    let Some(net) = nets.get(i) else {
+        return;
+    };
+    let Some(leader) = net.pipes.first() else {
+        return;
+    };
+    if add_fluid(nodes, leader, id.clone(), mb) {
+        return;
+    }
+    for p in &net.pipes {
+        if add_fluid(nodes, p, id.clone(), mb) {
+            return;
+        }
+    }
+    // Same or mixed fluid: still keep the millibuckets (may exceed cap).
+    if let Some(node) = nodes.get_mut(leader) {
+        if node.fluid_id.is_none() {
+            node.fluid_id = id;
+        }
+        node.fluid_mb += mb;
+    }
+}
+
+fn add_fluid(
+    nodes: &mut HashMap<PosKey, PipeNode>,
+    at: &PosKey,
+    id: Option<String>,
+    mb: i64,
+) -> bool {
+    let Some(node) = nodes.get_mut(at) else {
+        return false;
+    };
+    if node.kind != PipeKind::Fluid {
+        return false;
+    }
+    let compatible = node
+        .fluid_id
+        .as_ref()
+        .is_none_or(|fid| id.as_ref() == Some(fid));
+    if !compatible {
+        return false;
+    }
+    if node.fluid_id.is_none() {
+        node.fluid_id = id;
+    }
+    node.fluid_mb += mb;
+    true
 }
 
 /// Map of pipe pos → network index.
@@ -792,5 +833,62 @@ mod tests {
         let taken = nodes.remove(&a).unwrap();
         salvage_fluid(&mut nodes, &a, &taken);
         assert_eq!(nodes[&b].fluid_mb, 900);
+    }
+
+    #[test]
+    fn salvage_keeps_overflow_above_cap() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let b = PosKey::new("w", 1, 0, 0);
+        let mut nodes = HashMap::new();
+        let mut na = PipeNode::new(PipeKind::Fluid);
+        na.fluid_id = Some(crate::fluid::WATER.into());
+        na.fluid_mb = 1500;
+        let mut nb = PipeNode::new(PipeKind::Fluid);
+        nb.fluid_id = Some(crate::fluid::WATER.into());
+        nb.fluid_mb = crate::fluid::PIPE_TANK_MB;
+        nodes.insert(a.clone(), na);
+        nodes.insert(b.clone(), nb);
+        let taken = nodes.remove(&a).unwrap();
+        salvage_fluid(&mut nodes, &a, &taken);
+        assert_eq!(nodes[&b].fluid_mb, crate::fluid::PIPE_TANK_MB + 1500);
+    }
+
+    fn water_pipe(mb: i64) -> PipeNode {
+        let mut n = PipeNode::new(PipeKind::Fluid);
+        n.fluid_id = Some(crate::fluid::WATER.into());
+        n.fluid_mb = mb;
+        n
+    }
+
+    #[test]
+    fn settle_sums_tanks_when_networks_join() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let b = PosKey::new("w", 2, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(a.clone(), water_pipe(1000));
+        nodes.insert(b.clone(), water_pipe(1000));
+        let old = rebuild(&nodes);
+        assert_eq!(old.len(), 2);
+        nodes.insert(PosKey::new("w", 1, 0, 0), PipeNode::new(PipeKind::Fluid));
+        let new = rebuild(&nodes);
+        assert_eq!(new.len(), 1);
+        settle_tanks(&mut nodes, &old, &new);
+        let total: i64 = nodes.values().map(|n| n.fluid_mb).sum();
+        assert_eq!(total, 2000, "joining 1000+1000 must not overwrite");
+    }
+
+    #[test]
+    fn settle_keeps_overflow_when_join_exceeds_cap() {
+        let a = PosKey::new("w", 0, 0, 0);
+        let b = PosKey::new("w", 2, 0, 0);
+        let mut nodes = HashMap::new();
+        nodes.insert(a.clone(), water_pipe(crate::fluid::PIPE_TANK_MB));
+        nodes.insert(b.clone(), water_pipe(crate::fluid::PIPE_TANK_MB));
+        let old = rebuild(&nodes);
+        nodes.insert(PosKey::new("w", 1, 0, 0), PipeNode::new(PipeKind::Fluid));
+        let new = rebuild(&nodes);
+        settle_tanks(&mut nodes, &old, &new);
+        let total: i64 = nodes.values().map(|n| n.fluid_mb).sum();
+        assert_eq!(total, crate::fluid::PIPE_TANK_MB * 2);
     }
 }

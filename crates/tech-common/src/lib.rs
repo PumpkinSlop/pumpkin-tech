@@ -11,6 +11,7 @@
 pub mod global;
 pub mod chest;
 pub mod filter;
+pub mod host;
 pub mod ipc;
 pub mod nbt;
 pub mod pf;

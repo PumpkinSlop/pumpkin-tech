@@ -36,6 +36,7 @@ use pumpkin_plugin_api::{
 use tech_common::chest::{
     self, NBT_FIELD, PAGE_CONTROL_SLOT, PAGE_SLOTS, Saved, Tier, UPGRADES, Upgrade, page_range,
 };
+use tech_common::host;
 use tech_common::ipc::{
     IRONCHESTS_PLUGIN, InvAt, InvExtract, InvInsert, InvPeek, decode_request, encode_err, encode_ok,
 };
@@ -140,7 +141,8 @@ impl Plugin for IronChestsPlugin {
             EventPriority::High,
             true,
         );
-        context.register_event_handler::<BlockBreakEvent, _>(OnBreak, EventPriority::High, true);
+        // Lowest runs last (fork: Highest first). Teams/protect cancel at High.
+        context.register_event_handler::<BlockBreakEvent, _>(OnBreak, EventPriority::Lowest, true);
         context.register_event_handler::<InventoryClickEvent, _>(
             OnClick,
             EventPriority::High,
@@ -414,6 +416,9 @@ struct OnBreak;
 impl EventHandler<BlockBreakEvent> for OnBreak {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockBreakEvent>) {
         let Ok(ev) = event.get() else { return };
+        if !host::break_committed(ev.cancelled) {
+            return;
+        }
         let key = key_of(&ev.target_world, ev.block_pos);
         if let Some(tier) =
             tier_at(&ev.target_world, ev.block_pos).or_else(|| Tier::parse(&ev.block))
@@ -488,16 +493,21 @@ async fn try_upgrade(
     let vanilla_id = vanilla.block_name.clone();
     if up.from.matches(&vanilla_id) {
         let items = read_vanilla_slots(world, pos).await;
+        // Clear before swap so the host does not also drop these stacks.
+        // If place fails the vanilla chest is still there — write them back.
         clear_vanilla_slots(world, pos).await;
         let facing = facing_index(world, pos);
-        if !place_tier(world, pos, up.to, facing).await {
+        let placed = place_tier(world, pos, up.to, facing).await;
+        let (plugin_items, restore) = chest::vanilla_upgrade_destination(placed, items);
+        if !placed {
+            write_vanilla_slots(world, pos, &restore).await;
             return false;
         }
         let key = key_of(world, pos);
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             let mut c = Chest::new(up.to);
-            c.slots = chest::resize(items, up.to.slots());
+            c.slots = chest::resize(plugin_items, up.to.slots());
             c.restored = true;
             st.chests.insert(key, c);
         });
@@ -549,6 +559,22 @@ async fn place_tier(world: &World, pos: BlockPos, tier: Tier, facing: usize) -> 
 async fn clear_vanilla_slots(world: &World, pos: BlockPos) {
     if let Some(inv) = world.get_block_entity(pos).and_then(container_inv) {
         inv.clear().await;
+    }
+}
+
+async fn write_vanilla_slots(world: &World, pos: BlockPos, items: &[Option<Stack>]) {
+    let Some(inv) = world.get_block_entity(pos).and_then(container_inv) else {
+        return;
+    };
+    let size = inv.get_size() as usize;
+    for (i, slot) in items.iter().take(size).enumerate() {
+        match slot {
+            Some(s) => {
+                inv.set_item(i as u32, Some(ItemStack::new(&s.item, s.count)))
+                    .await;
+            }
+            None => inv.set_item(i as u32, None).await,
+        }
     }
 }
 

@@ -362,6 +362,25 @@ pub const fn consume_one_count(count: u8) -> Option<u8> {
     if count <= 1 { None } else { Some(count - 1) }
 }
 
+/// Where copied vanilla stacks go after a wood→tier upgrade attempt.
+///
+/// We clear the vanilla chest **before** replacing the block so a successful
+/// swap does not also drop the host inventory. If `place_tier` fails, the
+/// vanilla block is still there and the copied stacks must be written back.
+///
+/// Returns `(plugin_slots, vanilla_restore)`.
+#[must_use]
+pub fn vanilla_upgrade_destination(
+    place_ok: bool,
+    copied: Vec<Option<Stack>>,
+) -> (Vec<Option<Stack>>, Vec<Option<Stack>>) {
+    if place_ok {
+        (copied, Vec::new())
+    } else {
+        (Vec::new(), copied)
+    }
+}
+
 /// Shaped recipe: id, output, count, rows, keys.
 pub type Shaped = (
     &'static str,
@@ -588,5 +607,16 @@ mod tests {
     fn consume_one_count_clears_last_item() {
         assert_eq!(consume_one_count(1), None);
         assert_eq!(consume_one_count(4), Some(3));
+    }
+
+    #[test]
+    fn failed_vanilla_upgrade_restores_items() {
+        let copied = vec![Some(Stack::new("minecraft:dirt", 8))];
+        let (plugin, vanilla) = vanilla_upgrade_destination(false, copied.clone());
+        assert!(plugin.is_empty(), "place fail must not keep a plugin copy");
+        assert_eq!(vanilla[0].as_ref().unwrap().count, 8);
+        let (plugin, vanilla) = vanilla_upgrade_destination(true, copied);
+        assert_eq!(plugin[0].as_ref().unwrap().count, 8);
+        assert!(vanilla.is_empty(), "place ok: vanilla stays empty");
     }
 }

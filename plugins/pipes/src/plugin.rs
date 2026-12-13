@@ -8,6 +8,7 @@ use pumpkin_plugin_api::data_components::DataComponent;
 use pumpkin_plugin_api::events::{
     BlockBreakEvent, BlockPlaceEvent, EventHandler, EventRef, InventoryClickEvent,
     InventoryCloseEvent, PlayerInteractEvent, PlayerJoinEvent, PluginBlockEntityTickEvent,
+    PluginBlockNeighborUpdateEvent,
 };
 use pumpkin_plugin_api::gui::Gui;
 use pumpkin_plugin_api::host::block_content::{
@@ -41,11 +42,13 @@ use tech_common::ipc::{
 };
 use tech_common::pf;
 use tech_common::pipe::{
-    self, ITEMS, NBT_FIELD, Network, PipeKind, PipeNode, SideMode, apply_upgrade, index_of,
-    rebuild, salvage_fluid, settle_tanks, side_name,
+    self, ITEMS, NBT_FIELD, Network, PipeKind, PipeNode, RedstoneMode, SideMode, apply_upgrade,
+    index_of, rebuild, salvage_fluid, settle_tanks, side_name,
 };
 use tech_common::pos::PosKey;
+use tech_common::redstone;
 use tech_common::stack::{self, Stack};
+use tech_common::tanks;
 use tech_common::{global_state, nbt};
 
 use crate::pack;
@@ -86,6 +89,7 @@ struct State {
     pack_sha1: String,
     pack_url: String,
     since_save: HashMap<PosKey, u32>,
+    powered: HashMap<PosKey, bool>,
 }
 
 global_state! {
@@ -103,6 +107,8 @@ struct Saved {
     energy: u8,
     fluid_id: Option<String>,
     fluid_mb: i64,
+    #[serde(default)]
+    redstone: String,
 }
 
 struct PipesPlugin;
@@ -167,6 +173,7 @@ impl Plugin for PipesPlugin {
             false,
         );
         context.register_event_handler::<PlayerJoinEvent, _>(OnJoin, EventPriority::Normal, false);
+        redstone::install_neighbor_hook(&context, OnNeighbor);
         let kit = Command::new(&["pipez".to_string()], "Pipez")
             .then(CommandNode::literal("kit").execute(KitCmd));
         if let Err(e) = context.register_permission(&pumpkin_plugin_api::permission::Permission {
@@ -394,6 +401,41 @@ fn bp(pos: &PosKey) -> BlockPos {
     }
 }
 
+fn refresh_power(world: &World, pos: BlockPos, key: &PosKey) {
+    let powered = redstone::is_powered(world, pos);
+    STATE.with(|s| {
+        s.borrow_mut().powered.insert(key.clone(), powered);
+    });
+}
+
+fn extract_enabled(world: &World, pipe: &PosKey) -> bool {
+    let (mode, cached) = STATE.with(|s| {
+        let st = s.borrow();
+        let mode = st.pipes.get(pipe).map(|n| n.redstone).unwrap_or_default();
+        (mode, st.powered.get(pipe).copied())
+    });
+    let powered = cached.unwrap_or_else(|| {
+        let p = redstone::is_powered(world, bp(pipe));
+        STATE.with(|s| {
+            s.borrow_mut().powered.insert(pipe.clone(), p);
+        });
+        p
+    });
+    mode.allows_extract(powered)
+}
+
+struct OnNeighbor;
+impl EventHandler<PluginBlockNeighborUpdateEvent> for OnNeighbor {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PluginBlockNeighborUpdateEvent>) {
+        let Ok(ev) = event.get() else { return };
+        let key = key_of(&ev.target_world, ev.position);
+        let is_pipe = STATE.with(|s| s.borrow().pipes.contains_key(&key));
+        if is_pipe {
+            refresh_power(&ev.target_world, ev.position, &key);
+        }
+    }
+}
+
 struct OnPlace;
 impl EventHandler<BlockPlaceEvent> for OnPlace {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockPlaceEvent>) {
@@ -433,6 +475,7 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 salvage_fluid(&mut st.pipes, &key, &node);
+                st.powered.remove(&key);
                 st.dirty = true;
             });
             drop_upgrades(&ev.target_world, ev.block_pos, &node).await;
@@ -580,13 +623,15 @@ async fn open_filter_gui(player: &Player, key: PosKey) {
 }
 
 async fn render_filter(inv: &Inventory, key: &PosKey) {
-    let (filters, mode) = STATE.with(|s| {
-        s.borrow()
-            .pipes
-            .get(key)
-            .map_or((vec![None; 9], FilterMode::Block), |n| {
-                (n.filters.clone(), n.filter_mode)
-            })
+    let (filters, mode, redstone) = STATE.with(|s| {
+        s.borrow().pipes.get(key).map_or(
+            (
+                vec![None; 9],
+                FilterMode::Block,
+                RedstoneMode::OffWhenPowered,
+            ),
+            |n| (n.filters.clone(), n.filter_mode, n.redstone),
+        )
     });
     for i in 0..9 {
         match filters.get(i).and_then(Clone::clone) {
@@ -604,6 +649,14 @@ async fn render_filter(inv: &Inventory, key: &PosKey) {
         )
         .await;
     inv.set_item(9, Some(paper)).await;
+    let torch = ItemStack::new("minecraft:redstone_torch", 1);
+    let _ = torch
+        .set_typed_component(
+            DataComponent::ItemName,
+            TypedComponent::StringValue(redstone.display().to_string()),
+        )
+        .await;
+    inv.set_item(10, Some(torch)).await;
 }
 
 struct OnClick;
@@ -621,6 +674,12 @@ impl EventHandler<InventoryClickEvent> for OnClick {
             STATE.with(|s| {
                 if let Some(n) = s.borrow_mut().pipes.get_mut(&key) {
                     n.filter_mode = n.filter_mode.next();
+                }
+            });
+        } else if ev.slot == 10 {
+            STATE.with(|s| {
+                if let Some(n) = s.borrow_mut().pipes.get_mut(&key) {
+                    n.redstone = n.redstone.next();
                 }
             });
         } else if (0..9).contains(&ev.slot) {
@@ -683,6 +742,7 @@ fn restore(world: &World, pos: BlockPos, key: &PosKey, kind: PipeKind) {
         node.energy = sv.energy;
         node.fluid_id = sv.fluid_id;
         node.fluid_mb = sv.fluid_mb;
+        node.redstone = RedstoneMode::parse(&sv.redstone);
     }
     STATE.with(|s| {
         s.borrow_mut().pipes.insert(key.clone(), node);
@@ -715,6 +775,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         let pos = ev.position;
         let key = key_of(&ev.target_world, pos);
         restore(&ev.target_world, pos, &key, kind);
+        refresh_power(&ev.target_world, pos, &key);
         rebuild_if_dirty();
         let leader = STATE.with(|s| {
             let st = s.borrow();
@@ -749,6 +810,7 @@ fn maybe_save(world: &World, pos: BlockPos, key: &PosKey, kind: PipeKind) {
             energy: node.energy,
             fluid_id: node.fluid_id.clone(),
             fluid_mb: node.fluid_mb,
+            redstone: node.redstone.as_str().to_string(),
         })
     });
     if let Some(sv) = snap {
@@ -805,6 +867,9 @@ async fn tick_items(
             .unwrap_or(0)
     });
     for ex in extracts {
+        if !extract_enabled(world, &ex.pipe) {
+            continue;
+        }
         let rate = item_rate(&ex.pipe);
         let Some(stack) = pull_item(world, &uuid, &ex.neighbor, &ex.pipe, ex.side, rate).await
         else {
@@ -1023,12 +1088,45 @@ async fn set_cauldron(world: &World, pos: BlockPos, name: &str, level: i32) {
     }
 }
 
+fn add_leader_fluid(leader: &PosKey, fid: &str, took: i64) {
+    STATE.with(|s| {
+        if let Some(n) = s.borrow_mut().pipes.get_mut(leader) {
+            n.fluid_id = Some(fid.to_string());
+            n.fluid_mb += took;
+        }
+    });
+}
+
+fn take_leader_fluid(leader: &PosKey, used: i64) {
+    STATE.with(|s| {
+        if let Some(n) = s.borrow_mut().pipes.get_mut(leader) {
+            n.fluid_mb = (n.fluid_mb - used).max(0);
+            if n.fluid_mb == 0 {
+                n.fluid_id = None;
+            }
+        }
+    });
+}
+
+fn leader_room_for(leader: &PosKey, fid: &str) -> i64 {
+    STATE.with(|s| {
+        s.borrow().pipes.get(leader).map_or(0, |n| {
+            if n.fluid_id.as_deref().is_none_or(|id| id == fid) {
+                n.fluid_room()
+            } else {
+                0
+            }
+        })
+    })
+}
+
 async fn tick_fluids(
     world: &World,
     leader: &PosKey,
     extracts: &[pipe::Endpoint],
     inserts: &[pipe::Endpoint],
 ) {
+    let uuid = world_key(world);
     let rate = STATE.with(|s| {
         s.borrow()
             .pipes
@@ -1036,34 +1134,53 @@ async fn tick_fluids(
             .map_or(fluid::WATER_LEVEL_MB, PipeNode::fluid_rate)
     });
     for ex in extracts {
-        let at = bp(&ex.neighbor);
-        let (name, level) = cauldron_level(world, at);
-        let Some((fid, _)) = fluid::from_cauldron(&name, level) else {
-            continue;
-        };
-        if !node_allows(&ex.pipe, fid) {
+        if !extract_enabled(world, &ex.pipe) {
             continue;
         }
-        let room = STATE.with(|s| {
-            s.borrow().pipes.get(leader).map_or(0, |n| {
-                if n.fluid_id.as_deref().is_none_or(|id| id == fid) {
-                    n.fluid_room()
-                } else {
-                    0
-                }
-            })
+        let at = bp(&ex.neighbor);
+        let (name, level) = cauldron_level(world, at);
+        if let Some((fid, _)) = fluid::from_cauldron(&name, level) {
+            if !node_allows(&ex.pipe, fid) {
+                continue;
+            }
+            let want = rate.min(leader_room_for(leader, fid));
+            let Some((new_block, new_level, took)) = fluid::extract_cauldron(&name, level, want)
+            else {
+                continue;
+            };
+            set_cauldron(world, at, new_block, new_level).await;
+            add_leader_fluid(leader, fid, took);
+            continue;
+        }
+        if world.get_block_state(at).is_air {
+            continue;
+        }
+        let filter = STATE.with(|s| {
+            s.borrow()
+                .pipes
+                .get(leader)
+                .and_then(|n| n.fluid_id.clone())
         });
+        let room = STATE.with(|s| s.borrow().pipes.get(leader).map_or(0, PipeNode::fluid_room));
         let want = rate.min(room);
-        let Some((new_block, new_level, took)) = fluid::extract_cauldron(&name, level, want) else {
+        if want <= 0 {
+            continue;
+        }
+        let Ok(sim) = tanks::extract_at(&uuid, at, filter.as_deref(), want, true).await else {
             continue;
         };
-        set_cauldron(world, at, new_block, new_level).await;
-        STATE.with(|s| {
-            if let Some(n) = s.borrow_mut().pipes.get_mut(leader) {
-                n.fluid_id = Some(fid.to_string());
-                n.fluid_mb += took;
-            }
-        });
+        if sim.amount <= 0 || !node_allows(&ex.pipe, &sim.fluid) {
+            continue;
+        }
+        if leader_room_for(leader, &sim.fluid) < sim.amount.min(want) {
+            continue;
+        }
+        let Ok(got) = tanks::extract_at(&uuid, at, Some(&sim.fluid), want, false).await else {
+            continue;
+        };
+        if got.amount > 0 {
+            add_leader_fluid(leader, &got.fluid, got.amount);
+        }
     }
     let (fid, mut left) = STATE.with(|s| {
         s.borrow()
@@ -1084,25 +1201,31 @@ async fn tick_fluids(
         }
         let at = bp(&ins.neighbor);
         let (name, level) = cauldron_level(world, at);
-        let Some((nb, nl, used)) = fluid::insert_cauldron(&name, level, &fid, left) else {
+        if let Some((nb, nl, used)) = fluid::insert_cauldron(&name, level, &fid, left) {
+            set_cauldron(world, at, nb, nl).await;
+            left -= used;
+            take_leader_fluid(leader, used);
+            continue;
+        }
+        if world.get_block_state(at).is_air {
+            continue;
+        }
+        let Ok(used) = tanks::insert_at(&uuid, at, &fid, left, false).await else {
             continue;
         };
-        set_cauldron(world, at, nb, nl).await;
-        left -= used;
-        STATE.with(|s| {
-            if let Some(n) = s.borrow_mut().pipes.get_mut(leader) {
-                n.fluid_mb = (n.fluid_mb - used).max(0);
-                if n.fluid_mb == 0 {
-                    n.fluid_id = None;
-                }
-            }
-        });
+        if used > 0 {
+            left -= used;
+            take_leader_fluid(leader, used);
+        }
     }
 }
 
 async fn tick_energy(world: &World, extracts: &[pipe::Endpoint], inserts: &[pipe::Endpoint]) {
     let uuid = world_key(world);
     for ex in extracts {
+        if !extract_enabled(world, &ex.pipe) {
+            continue;
+        }
         let rate = STATE.with(|s| {
             s.borrow()
                 .pipes
@@ -1190,3 +1313,20 @@ impl CommandHandler for KitCmd {
 }
 
 pumpkin_plugin_api::register_plugin!(PipesPlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_saved_json_defaults_redstone_off_when_powered() {
+        let sv: Saved = serde_json::from_str(
+            r#"{"kind":"item_pipe","modes":[],"filters":[],"filter_mode":"block","speed":0,"stack":0,"energy":0,"fluid_id":null,"fluid_mb":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            RedstoneMode::parse(&sv.redstone),
+            RedstoneMode::OffWhenPowered
+        );
+    }
+}

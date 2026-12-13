@@ -17,7 +17,7 @@ pub const NBT_FIELD: &str = "PipeData";
 pub enum PipeKind {
     /// Item pipes.
     Item,
-    /// Fluid pipes (cauldrons).
+    /// Fluid pipes (cauldrons + `modkit-core` tanks).
     Fluid,
     /// Energy (PF) pipes.
     Energy,
@@ -133,6 +133,70 @@ impl SideMode {
     }
 }
 
+/// Pipez redstone control for extracting pipes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RedstoneMode {
+    /// Always extract.
+    Ignore,
+    /// Extract only when **not** powered (Pipez default).
+    #[default]
+    OffWhenPowered,
+    /// Extract only when powered.
+    OnWhenPowered,
+}
+
+impl RedstoneMode {
+    /// Cycle Ignore → Off when powered → On when powered.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Ignore => Self::OffWhenPowered,
+            Self::OffWhenPowered => Self::OnWhenPowered,
+            Self::OnWhenPowered => Self::Ignore,
+        }
+    }
+
+    /// Stable token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::OffWhenPowered => "off_when_powered",
+            Self::OnWhenPowered => "on_when_powered",
+        }
+    }
+
+    /// GUI label.
+    #[must_use]
+    pub const fn display(self) -> &'static str {
+        match self {
+            Self::Ignore => "Redstone: Ignore",
+            Self::OffWhenPowered => "Redstone: Off when powered",
+            Self::OnWhenPowered => "Redstone: On when powered",
+        }
+    }
+
+    /// Parse [`Self::as_str`]; unknown / empty → Off when powered.
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "ignore" => Self::Ignore,
+            "on_when_powered" | "on" => Self::OnWhenPowered,
+            _ => Self::OffWhenPowered,
+        }
+    }
+
+    /// Whether this extracting pipe may pull this tick.
+    #[must_use]
+    pub const fn allows_extract(self, powered: bool) -> bool {
+        match self {
+            Self::Ignore => true,
+            Self::OffWhenPowered => !powered,
+            Self::OnWhenPowered => powered,
+        }
+    }
+}
+
 /// One pipe's configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipeNode {
@@ -154,6 +218,9 @@ pub struct PipeNode {
     pub fluid_id: Option<String>,
     /// Millibuckets in [`Self::fluid_id`].
     pub fluid_mb: i64,
+    /// Redstone control (extract sides).
+    #[serde(default)]
+    pub redstone: RedstoneMode,
 }
 
 impl PipeNode {
@@ -170,6 +237,7 @@ impl PipeNode {
             energy: 0,
             fluid_id: None,
             fluid_mb: 0,
+            redstone: RedstoneMode::OffWhenPowered,
         }
     }
 
@@ -733,6 +801,28 @@ mod tests {
         let nets = rebuild(&nodes);
         assert_eq!(nets[0].extracts.len(), 1);
         assert_eq!(nets[0].extracts[0].neighbor, a.neighbour(5));
+    }
+
+    #[test]
+    fn redstone_mode_default_is_off_when_powered() {
+        let n = PipeNode::new(PipeKind::Item);
+        assert_eq!(n.redstone, RedstoneMode::OffWhenPowered);
+        assert!(RedstoneMode::Ignore.allows_extract(true));
+        assert!(RedstoneMode::Ignore.allows_extract(false));
+        assert!(!RedstoneMode::OffWhenPowered.allows_extract(true));
+        assert!(RedstoneMode::OffWhenPowered.allows_extract(false));
+        assert!(RedstoneMode::OnWhenPowered.allows_extract(true));
+        assert!(!RedstoneMode::OnWhenPowered.allows_extract(false));
+        assert_eq!(RedstoneMode::parse(""), RedstoneMode::OffWhenPowered);
+        assert_eq!(
+            RedstoneMode::parse("ignore").next(),
+            RedstoneMode::OffWhenPowered
+        );
+        assert_eq!(
+            RedstoneMode::OffWhenPowered.next(),
+            RedstoneMode::OnWhenPowered
+        );
+        assert_eq!(RedstoneMode::OnWhenPowered.next(), RedstoneMode::Ignore);
     }
 
     #[test]

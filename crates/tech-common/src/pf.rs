@@ -1,4 +1,4 @@
-//! Shared Pumpkin Flux via the `modkit-energy` library plugin.
+//! Shared Pumpkin Flux via the `modkit-core` library plugin.
 //!
 //! Call names match `pumpkin_modkit::energy`: `create` / `get` / `give` / `take` /
 //! `remove`. Transport is upstream IPC (`pumpkin:plugin/ipc`) so pumpkin-dynamics
@@ -6,7 +6,8 @@
 //!
 //! pumpkin-tech is public; PumpkinSlop/modkit is private, so this crate does not
 //! git-depend on `pumpkin-modkit`. The JSON envelope is the published
-//! `modkit-energy.*` contract (same as jack-o-storage `pf.rs`).
+//! `modkit-energy.*` contract (same as jack-o-storage `pf.rs`). The recipient
+//! plugin id is [`PLUGIN_ID`] (`modkit-core`); route names stay `modkit-energy.*`.
 
 use pumpkin_plugin_api::host::ipc;
 use pumpkin_plugin_api::world::{BlockPos, World};
@@ -15,8 +16,13 @@ use serde_json::{Value, json};
 
 use crate::ipc::VERSION;
 
-/// Plugin id / metadata name of the energy library plugin.
-pub const PLUGIN_ID: &str = "modkit-energy";
+/// Plugin id / metadata name of the shared library plugin (`modkit-core`).
+///
+/// Energy routes stay `modkit-energy.*`; this is the IPC recipient.
+pub const PLUGIN_ID: &str = "modkit-core";
+
+/// Pre-rename plugin id. Energy **routes** still use this prefix.
+pub const LEGACY_PLUGIN_ID: &str = "modkit-energy";
 
 /// Energy amount (Pumpkin Flux).
 pub type Pf = i64;
@@ -180,7 +186,7 @@ pub async fn take_at(world: &str, at: BlockPos, amount: i64) -> i64 {
     .unwrap_or(0)
 }
 
-/// Drops the buffer (call on break). `modkit-energy` also cleans up on break.
+/// Drops the buffer (call on break). `modkit-core` also cleans up on break.
 pub async fn remove(world: World, at: BlockPos) {
     let id = world_id(&world);
     let _: Result<bool, _> = call("modkit-energy.remove", &PosRef::new(id, at)).await;
@@ -223,6 +229,8 @@ mod tests {
         let at = PosRef::new("w", BlockPos { x: 0, y: 0, z: 0 });
         let b = encode_request("modkit-energy.get", &at).unwrap();
         let s = String::from_utf8(b).unwrap();
+        assert_eq!(PLUGIN_ID, "modkit-core");
+        assert_eq!(LEGACY_PLUGIN_ID, "modkit-energy");
         assert!(s.contains("modkit-energy.get"));
         assert!(s.contains("\"v\":1"));
         let ok = decode_ok::<i64>(br#"{"v":1,"ok":7}"#).unwrap();

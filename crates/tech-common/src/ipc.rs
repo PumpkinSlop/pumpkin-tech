@@ -1,7 +1,8 @@
 //! Untyped JSON IPC envelope matching `pumpkin_modkit::ipc` (`v` / `route` / `body`).
 //!
 //! jos and this crate cannot git-depend on private modkit; the envelope is the
-//! published contract `modkit-energy` and `ironchests.inv.*` share.
+//! published contract `modkit-core` (`modkit-energy.*` + `modkit-core.fluid.*`)
+//! and `ironchests.inv.*` share.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};

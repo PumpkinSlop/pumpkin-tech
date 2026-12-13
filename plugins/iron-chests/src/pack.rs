@@ -53,6 +53,10 @@ pub fn assets() -> Vec<Asset> {
         path: "assets/ironchests/lang/en_us.json".into(),
         data: lang.into_bytes(),
     });
+    out.push(Asset {
+        path: "assets/ironchests/pumpkinslop/tab.json".into(),
+        data: br#"{"title":"Iron Chests","icon":"ironchests:iron_chest"}"#.to_vec(),
+    });
     for t in Tier::ALL {
         let tex = format!("ironchests:block/{}", t.path());
         let blockstate = format!(
@@ -155,5 +159,12 @@ mod tests {
                 .any(|x| x.path == "assets/ironchests/textures/item/wood_iron_upgrade.png")
         );
         assert!(a.iter().any(|x| x.path == "pack.mcmeta"));
+        let tab = a
+            .iter()
+            .find(|x| x.path == "assets/ironchests/pumpkinslop/tab.json")
+            .expect("tab.json");
+        let v: serde_json::Value = serde_json::from_slice(&tab.data).unwrap();
+        assert_eq!(v["title"], "Iron Chests");
+        assert_eq!(v["icon"], "ironchests:iron_chest");
     }
 }

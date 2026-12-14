@@ -1,13 +1,16 @@
 //! Generated resource-pack assets (16×16 original art).
 //!
 //! Chest blockstates render the body only. A separate lid model (latch included)
-//! is listed in `pumpkinslop/lids.json` for the client overlay. Body and lid
-//! meet at y=10 with no overlapping volume or shared coplanar faces. Textures
-//! are original PumpkinSlop pixel art in the style of Iron Chests — not copies
-//! of the GPL-3.0 Iron Chests PNGs.
+//! is listed in `pumpkinslop/lids.json` for the client overlay. Lid `down` sits
+//! at y=10. Body interior is a well: floor at y=9 plus 1px inward rim walls up
+//! to y=10, so nothing is coplanar with the lid when closed.
+//! Textures are original PumpkinSlop pixel art in the style of Iron Chests —
+//! not copies of the GPL-3.0 Iron Chests PNGs.
 
 use tech_common::chest::{Tier, UPGRADES, UpgradeFrom};
-use tech_common::png::{chest_16, chest_bottom_16, chest_side_16, chest_top_16, upgrade_16};
+use tech_common::png::{
+    chest_16, chest_bottom_16, chest_inside_16, chest_side_16, chest_top_16, upgrade_16,
+};
 
 /// One pack file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +115,10 @@ pub fn assets() -> Vec<Asset> {
             path: format!("assets/ironchests/textures/block/{}_bottom.png", t.path()),
             data: chest_bottom_16(c, crystal),
         });
+        out.push(Asset {
+            path: format!("assets/ironchests/textures/block/{}_inside.png", t.path()),
+            data: chest_inside_16(c),
+        });
     }
     for u in UPGRADES {
         let im = format!(
@@ -168,12 +175,15 @@ fn textures_json(base: &str) -> String {
     "front": "{base}",
     "side": "{base}_side",
     "top": "{base}_top",
-    "bottom": "{base}_bottom"
+    "bottom": "{base}_bottom",
+    "inside": "{base}_inside"
   }}"#
     )
 }
 
-fn body_element() -> String {
+/// Outer shell to y=10 (no `up` — that plane is the lid), recessed floor at
+/// y=9, and 1px inward rim walls y=9..10 so an open chest is solid.
+fn body_elements() -> String {
     format!(
         r#"{{
       "from": [1, 0, 1],
@@ -183,19 +193,59 @@ fn body_element() -> String {
         "south": {sbody},
         "east": {sbody},
         "west": {sbody},
-        "up": {bup},
         "down": {bdown}
+      }}
+    }},
+    {{
+      "from": [1, 0, 1],
+      "to": [15, 9, 15],
+      "faces": {{
+        "up": {floor}
+      }}
+    }},
+    {{
+      "from": [1, 9, 1],
+      "to": [15, 10, 2],
+      "faces": {{
+        "south": {rim},
+        "up": {rim}
+      }}
+    }},
+    {{
+      "from": [1, 9, 14],
+      "to": [15, 10, 15],
+      "faces": {{
+        "north": {rim},
+        "up": {rim}
+      }}
+    }},
+    {{
+      "from": [1, 9, 2],
+      "to": [2, 10, 14],
+      "faces": {{
+        "east": {rim},
+        "up": {rim_ew}
+      }}
+    }},
+    {{
+      "from": [14, 9, 2],
+      "to": [15, 10, 14],
+      "faces": {{
+        "west": {rim},
+        "up": {rim_ew}
       }}
     }}"#,
         nbody = face("#front", 1, 6, 15, 16),
         sbody = face("#side", 1, 6, 15, 16),
-        bup = face("#bottom", 1, 1, 15, 15),
         bdown = face("#bottom", 1, 1, 15, 15),
+        floor = face("#inside", 1, 1, 15, 15),
+        rim = face("#inside", 1, 1, 15, 2),
+        rim_ew = face("#inside", 1, 1, 2, 14),
     )
 }
 
-/// Lid sits on y=10 (body top). No `down` face — that plane belongs to the body.
-/// Latch has no `south` face — that plane is the body north at z=1.
+/// Lid sits on y=10. All six faces, no cullface — the lid rotates, so every
+/// face must stay drawn. Latch includes south so it is solid when open.
 fn lid_elements() -> String {
     format!(
         r#"{{
@@ -206,7 +256,8 @@ fn lid_elements() -> String {
         "south": {slid},
         "east": {slid},
         "west": {slid},
-        "up": {ltop}
+        "up": {ltop},
+        "down": {linside}
       }}
     }},
     {{
@@ -214,6 +265,7 @@ fn lid_elements() -> String {
       "to": [9, 11, 1],
       "faces": {{
         "north": {latch_n},
+        "south": {latch_n},
         "east": {latch_e},
         "west": {latch_w},
         "up": {latch_u},
@@ -223,6 +275,7 @@ fn lid_elements() -> String {
         nlid = face("#front", 1, 2, 15, 6),
         slid = face("#side", 1, 2, 15, 6),
         ltop = face("#top", 1, 1, 15, 15),
+        linside = face("#inside", 1, 1, 15, 15),
         latch_n = face("#front", 7, 4, 9, 9),
         latch_e = face("#front", 7, 4, 8, 9),
         latch_w = face("#front", 8, 4, 9, 9),
@@ -268,7 +321,7 @@ fn chest_body_model(base: &str) -> String {
 }}
 "#,
         textures = textures_json(base),
-        body = body_element(),
+        body = body_elements(),
     )
 }
 
@@ -327,7 +380,7 @@ fn chest_item_model(base: &str) -> String {
 }}
 "#,
         textures = textures_json(base),
-        body = body_element(),
+        body = body_elements(),
         lid = lid_elements(),
     )
 }
@@ -366,6 +419,8 @@ mod tests {
             assert!(a.iter().any(|x| x.path == p), "{p}");
             let side = format!("assets/ironchests/textures/block/{}_side.png", t.path());
             assert!(a.iter().any(|x| x.path == side), "{side}");
+            let inside = format!("assets/ironchests/textures/block/{}_inside.png", t.path());
+            assert!(a.iter().any(|x| x.path == inside), "{inside}");
         }
         assert!(
             a.iter()
@@ -390,10 +445,40 @@ mod tests {
         .unwrap();
         assert_eq!(m["parent"], "minecraft:block/block");
         let els = m["elements"].as_array().expect("elements");
-        assert_eq!(els.len(), 1, "blockstate body only");
+        assert_eq!(els.len(), 6, "shell + floor + 4 rim walls");
         assert_eq!(els[0]["from"], serde_json::json!([1, 0, 1]));
         assert_eq!(els[0]["to"], serde_json::json!([15, 10, 15]));
-        assert!(els[0]["faces"].get("up").is_some());
+        assert!(
+            els[0]["faces"].get("up").is_none(),
+            "outer shell must not meet lid at y=10"
+        );
+        for dir in ["north", "south", "east", "west", "down"] {
+            let f = &els[0]["faces"][dir];
+            assert!(f.is_object(), "body {dir}");
+            assert!(f.get("cullface").is_none(), "body {dir} must not cull");
+        }
+        assert_eq!(els[1]["to"], serde_json::json!([15, 9, 15]));
+        assert_eq!(els[1]["faces"]["up"]["texture"], "#inside");
+        assert!(els[1]["faces"].get("up").unwrap().get("cullface").is_none());
+        for wall in &els[2..] {
+            assert_eq!(wall["to"][1], 10, "rim reaches y=10");
+            let up = &wall["faces"]["up"];
+            assert!(up.is_object(), "rim up caps the well lip");
+            assert_eq!(up["texture"], "#inside");
+            assert!(up.get("cullface").is_none());
+            assert!(
+                wall["faces"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|f| f.get("cullface").is_none()),
+                "rim must not cull"
+            );
+        }
+        let inward = ["south", "north", "east", "west"];
+        for (wall, dir) in els[2..].iter().zip(inward) {
+            assert_eq!(wall["faces"][dir]["texture"], "#inside");
+        }
         let lid: serde_json::Value = serde_json::from_slice(
             &asset(&a, "assets/ironchests/models/block/iron_chest_lid.json").data,
         )
@@ -402,20 +487,23 @@ mod tests {
         assert_eq!(lels.len(), 2);
         assert_eq!(lels[0]["from"], serde_json::json!([1, 10, 1]));
         assert_eq!(lels[0]["to"], serde_json::json!([15, 14, 15]));
-        assert!(
-            lels[0]["faces"].get("down").is_none(),
-            "lid must not share y=10 with body up"
-        );
+        for dir in ["north", "south", "east", "west", "up", "down"] {
+            let f = &lels[0]["faces"][dir];
+            assert!(f.is_object(), "lid {dir}");
+            assert!(f.get("cullface").is_none(), "lid {dir} must not cull");
+        }
+        assert_eq!(lels[0]["faces"]["down"]["texture"], "#inside");
         assert_eq!(lels[1]["from"], serde_json::json!([7, 7, 0]));
-        assert!(
-            lels[1]["faces"].get("south").is_none(),
-            "latch must not share z=1 with body north"
-        );
+        for dir in ["north", "south", "east", "west", "up", "down"] {
+            let f = &lels[1]["faces"][dir];
+            assert!(f.is_object(), "latch {dir}");
+            assert!(f.get("cullface").is_none(), "latch {dir} must not cull");
+        }
         let item: serde_json::Value = serde_json::from_slice(
             &asset(&a, "assets/ironchests/models/item/gold_chest.json").data,
         )
         .unwrap();
-        assert_eq!(item["elements"].as_array().unwrap().len(), 3);
+        assert_eq!(item["elements"].as_array().unwrap().len(), 8);
         assert!(item["display"]["gui"]["rotation"].is_array());
         let bs: serde_json::Value = serde_json::from_slice(
             &asset(&a, "assets/ironchests/blockstates/copper_chest.json").data,

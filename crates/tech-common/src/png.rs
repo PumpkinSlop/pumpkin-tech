@@ -34,6 +34,13 @@ pub fn chest_bottom_16(color: [u8; 3], crystal: bool) -> Vec<u8> {
     encode(16, 16, &chest_face(color, crystal, Face::Bottom))
 }
 
+/// Chest **interior** 16×16: opaque dark well, metal rim. Body floor and lid underside.
+/// Always opaque so an open chest is solid from every angle (crystal included).
+#[must_use]
+pub fn chest_inside_16(color: [u8; 3]) -> Vec<u8> {
+    encode(16, 16, &chest_inside_rgba(color))
+}
+
 /// Upgrade item 16×16: mini chest in `to` metal, `from` band, chevron.
 #[must_use]
 pub fn upgrade_16(from: [u8; 3], to: [u8; 3]) -> Vec<u8> {
@@ -199,6 +206,21 @@ fn chest_face(color: [u8; 3], crystal: bool, face: Face) -> [u8; 16 * 16 * 4] {
             }
         }
     }
+    buf
+}
+
+fn chest_inside_rgba(color: [u8; 3]) -> [u8; 16 * 16 * 4] {
+    let s = swatch(color, false);
+    let well = mul(s.fill, 48);
+    let deep = mul(s.fill, 32);
+    let mut buf = [0u8; 16 * 16 * 4];
+    fill(&mut buf, 0, 0, 16, 16, s.frame, 255);
+    fill(&mut buf, 1, 1, 15, 15, well, 255);
+    fill(&mut buf, 2, 2, 14, 14, deep, 255);
+    fill(&mut buf, 1, 1, 15, 2, mul(s.frame, 140), 255);
+    fill(&mut buf, 1, 1, 2, 15, mul(s.frame, 140), 255);
+    fill(&mut buf, 14, 1, 15, 15, mul(s.frame, 70), 255);
+    fill(&mut buf, 1, 14, 15, 15, mul(s.frame, 70), 255);
     buf
 }
 
@@ -409,6 +431,26 @@ mod tests {
     }
 
     #[test]
+    fn chest_inside_is_opaque_and_darker_than_fill() {
+        let pix = chest_inside_rgba([0xA8, 0xB0, 0xB8]);
+        assert!(
+            pix.chunks(4).all(|p| p[3] == 255),
+            "interior never translucent"
+        );
+        let well = {
+            let i = (8 * 16 + 8) * 4;
+            [pix[i], pix[i + 1], pix[i + 2]]
+        };
+        let fill = [0xA8, 0xB0, 0xB8];
+        assert!(
+            well[0] < fill[0] && well[1] < fill[1] && well[2] < fill[2],
+            "well darker than metal"
+        );
+        let crystal = chest_inside_rgba([0xC8, 0xF0, 0xF8]);
+        assert_eq!(crystal[(8 * 16 + 8) * 4 + 3], 255);
+    }
+
+    #[test]
     fn upgrade_has_transparent_corners() {
         let pix = upgrade_rgba([0x6B, 0x4A, 0x2A], [0xA8, 0xB0, 0xB8]);
         assert_eq!(pix[3], 0);
@@ -436,6 +478,7 @@ mod tests {
                 chest_top_16(*color, *crystal),
             )
             .unwrap();
+            std::fs::write(format!("{dir}/{name}_inside.png"), chest_inside_16(*color)).unwrap();
         }
         std::fs::write(
             format!("{dir}/wood_iron_upgrade.png"),

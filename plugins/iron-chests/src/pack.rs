@@ -1,8 +1,10 @@
 //! Generated resource-pack assets (16×16 original art).
 //!
-//! Chest block models use vanilla chest proportions (14×14 body inset, lid
-//! seam, north latch). Textures are original PumpkinSlop pixel art in the
-//! style of Iron Chests — not copies of the GPL-3.0 Iron Chests PNGs.
+//! Chest blockstates render the body only. A separate lid model (latch included)
+//! is listed in `pumpkinslop/lids.json` for the client overlay. Body and lid
+//! meet at y=10 with no overlapping volume or shared coplanar faces. Textures
+//! are original PumpkinSlop pixel art in the style of Iron Chests — not copies
+//! of the GPL-3.0 Iron Chests PNGs.
 
 use tech_common::chest::{Tier, UPGRADES, UpgradeFrom};
 use tech_common::png::{chest_16, chest_bottom_16, chest_side_16, chest_top_16, upgrade_16};
@@ -61,31 +63,27 @@ pub fn assets() -> Vec<Asset> {
         path: "assets/ironchests/pumpkinslop/tab.json".into(),
         data: br#"{"title":"Iron Chests","icon":"ironchests:iron_chest"}"#.to_vec(),
     });
+    out.push(Asset {
+        path: "assets/ironchests/pumpkinslop/lids.json".into(),
+        data: lids_json().into_bytes(),
+    });
     for t in Tier::ALL {
         let tex = format!("ironchests:block/{}", t.path());
-        let blockstate = format!(
-            r#"{{
-  "variants": {{
-    "facing=north": {{ "model": "ironchests:block/{0}" }},
-    "facing=east": {{ "model": "ironchests:block/{0}", "y": 90 }},
-    "facing=south": {{ "model": "ironchests:block/{0}", "y": 180 }},
-    "facing=west": {{ "model": "ironchests:block/{0}", "y": 270 }}
-  }}
-}}
-"#,
-            t.path()
-        );
         out.push(Asset {
             path: format!("assets/ironchests/blockstates/{}.json", t.path()),
-            data: blockstate.into_bytes(),
+            data: chest_blockstate(t.path()).into_bytes(),
         });
         out.push(Asset {
             path: format!("assets/ironchests/models/block/{}.json", t.path()),
-            data: chest_block_model(&tex).into_bytes(),
+            data: chest_body_model(&tex).into_bytes(),
+        });
+        out.push(Asset {
+            path: format!("assets/ironchests/models/block/{}_lid.json", t.path()),
+            data: chest_lid_model(&tex).into_bytes(),
         });
         out.push(Asset {
             path: format!("assets/ironchests/models/item/{}.json", t.path()),
-            data: chest_item_model(t.path()).into_bytes(),
+            data: chest_item_model(&tex).into_bytes(),
         });
         out.push(Asset {
             path: format!("assets/ironchests/items/{}.json", t.path()),
@@ -154,29 +152,30 @@ fn upgrade_from_color(from: UpgradeFrom) -> [u8; 3] {
     }
 }
 
+/// Lid hinge: back top edge of the north-facing body (`z=15`, `y=10`).
+const LID_PIVOT: [i32; 3] = [8, 10, 15];
+const LID_AXIS: &str = "x";
+const LID_MAX_ANGLE: i32 = 90;
+
 fn face(tex: &str, u0: i32, v0: i32, u1: i32, v1: i32) -> String {
     format!(r#"{{ "uv": [{u0}, {v0}, {u1}, {v1}], "texture": "{tex}" }}"#)
 }
 
-/// Vanilla chest proportions: 14×10 body, 14×5 lid, 2×4 latch on north.
-fn chest_block_model(base: &str) -> String {
-    let front = base;
-    let side = format!("{base}_side");
-    let top = format!("{base}_top");
-    let bottom = format!("{base}_bottom");
+fn textures_json(base: &str) -> String {
     format!(
         r#"{{
-  "parent": "minecraft:block/block",
-  "ambientocclusion": true,
-  "textures": {{
-    "particle": "{front}",
-    "front": "{front}",
-    "side": "{side}",
-    "top": "{top}",
-    "bottom": "{bottom}"
-  }},
-  "elements": [
-    {{
+    "particle": "{base}",
+    "front": "{base}",
+    "side": "{base}_side",
+    "top": "{base}_top",
+    "bottom": "{base}_bottom"
+  }}"#
+    )
+}
+
+fn body_element() -> String {
+    format!(
+        r#"{{
       "from": [1, 0, 1],
       "to": [15, 10, 15],
       "faces": {{
@@ -187,17 +186,27 @@ fn chest_block_model(base: &str) -> String {
         "up": {bup},
         "down": {bdown}
       }}
-    }},
-    {{
-      "from": [1, 9, 1],
+    }}"#,
+        nbody = face("#front", 1, 6, 15, 16),
+        sbody = face("#side", 1, 6, 15, 16),
+        bup = face("#bottom", 1, 1, 15, 15),
+        bdown = face("#bottom", 1, 1, 15, 15),
+    )
+}
+
+/// Lid sits on y=10 (body top). No `down` face — that plane belongs to the body.
+/// Latch has no `south` face — that plane is the body north at z=1.
+fn lid_elements() -> String {
+    format!(
+        r#"{{
+      "from": [1, 10, 1],
       "to": [15, 14, 15],
       "faces": {{
         "north": {nlid},
         "south": {slid},
         "east": {slid},
         "west": {slid},
-        "up": {ltop},
-        "down": {ltop}
+        "up": {ltop}
       }}
     }},
     {{
@@ -210,16 +219,9 @@ fn chest_block_model(base: &str) -> String {
         "up": {latch_u},
         "down": {latch_d}
       }}
-    }}
-  ]
-}}
-"#,
-        nbody = face("#front", 1, 6, 15, 16),
-        sbody = face("#side", 1, 6, 15, 16),
-        bup = face("#bottom", 1, 1, 15, 15),
-        bdown = face("#bottom", 1, 1, 15, 15),
-        nlid = face("#front", 1, 1, 15, 6),
-        slid = face("#side", 1, 1, 15, 6),
+    }}"#,
+        nlid = face("#front", 1, 2, 15, 6),
+        slid = face("#side", 1, 2, 15, 6),
         ltop = face("#top", 1, 1, 15, 15),
         latch_n = face("#front", 7, 4, 9, 9),
         latch_e = face("#front", 7, 4, 8, 9),
@@ -229,11 +231,73 @@ fn chest_block_model(base: &str) -> String {
     )
 }
 
-fn chest_item_model(path: &str) -> String {
+fn chest_blockstate(path: &str) -> String {
+    let y = |facing: &str| match facing {
+        "east" => ", \"y\": 90",
+        "south" => ", \"y\": 180",
+        "west" => ", \"y\": 270",
+        _ => "",
+    };
+    let mut variants = String::new();
+    let mut first = true;
+    for facing in ["north", "east", "south", "west"] {
+        for open in ["false", "true"] {
+            if !first {
+                variants.push_str(",\n");
+            }
+            first = false;
+            variants.push_str(&format!(
+                r#"    "facing={facing},open={open}": {{ "model": "ironchests:block/{path}"{rot} }}"#,
+                rot = y(facing)
+            ));
+        }
+    }
+    format!("{{\n  \"variants\": {{\n{variants}\n  }}\n}}\n")
+}
+
+/// Body only. Both `open=true` and `open=false` use this.
+fn chest_body_model(base: &str) -> String {
     format!(
         r#"{{
-  "parent": "ironchests:block/{path}",
+  "parent": "minecraft:block/block",
+  "ambientocclusion": true,
+  "textures": {textures},
+  "elements": [
+    {body}
+  ]
+}}
+"#,
+        textures = textures_json(base),
+        body = body_element(),
+    )
+}
+
+fn chest_lid_model(base: &str) -> String {
+    format!(
+        r#"{{
+  "parent": "minecraft:block/block",
+  "ambientocclusion": true,
+  "textures": {textures},
+  "elements": [
+    {lid}
+  ]
+}}
+"#,
+        textures = textures_json(base),
+        lid = lid_elements(),
+    )
+}
+
+fn chest_item_model(base: &str) -> String {
+    format!(
+        r#"{{
+  "parent": "minecraft:block/block",
   "gui_light": "side",
+  "textures": {textures},
+  "elements": [
+    {body},
+    {lid}
+  ],
   "display": {{
     "gui": {{
       "rotation": [30, 225, 0],
@@ -261,8 +325,27 @@ fn chest_item_model(path: &str) -> String {
     }}
   }}
 }}
-"#
+"#,
+        textures = textures_json(base),
+        body = body_element(),
+        lid = lid_elements(),
     )
+}
+
+fn lids_json() -> String {
+    let mut blocks = serde_json::Map::new();
+    for t in Tier::ALL {
+        blocks.insert(
+            t.block_id().to_string(),
+            serde_json::json!({
+                "lid": format!("ironchests:block/{}_lid", t.path()),
+                "pivot": LID_PIVOT,
+                "axis": LID_AXIS,
+                "max_angle": LID_MAX_ANGLE,
+            }),
+        );
+    }
+    serde_json::to_string(&serde_json::json!({ "blocks": blocks })).expect("lids.json")
 }
 
 #[cfg(test)]
@@ -307,22 +390,56 @@ mod tests {
         .unwrap();
         assert_eq!(m["parent"], "minecraft:block/block");
         let els = m["elements"].as_array().expect("elements");
-        assert_eq!(els.len(), 3);
+        assert_eq!(els.len(), 1, "blockstate body only");
         assert_eq!(els[0]["from"], serde_json::json!([1, 0, 1]));
         assert_eq!(els[0]["to"], serde_json::json!([15, 10, 15]));
-        assert_eq!(els[1]["from"], serde_json::json!([1, 9, 1]));
-        assert_eq!(els[1]["to"], serde_json::json!([15, 14, 15]));
-        assert_eq!(els[2]["from"], serde_json::json!([7, 7, 0]));
+        assert!(els[0]["faces"].get("up").is_some());
+        let lid: serde_json::Value = serde_json::from_slice(
+            &asset(&a, "assets/ironchests/models/block/iron_chest_lid.json").data,
+        )
+        .unwrap();
+        let lels = lid["elements"].as_array().expect("lid elements");
+        assert_eq!(lels.len(), 2);
+        assert_eq!(lels[0]["from"], serde_json::json!([1, 10, 1]));
+        assert_eq!(lels[0]["to"], serde_json::json!([15, 14, 15]));
+        assert!(
+            lels[0]["faces"].get("down").is_none(),
+            "lid must not share y=10 with body up"
+        );
+        assert_eq!(lels[1]["from"], serde_json::json!([7, 7, 0]));
+        assert!(
+            lels[1]["faces"].get("south").is_none(),
+            "latch must not share z=1 with body north"
+        );
         let item: serde_json::Value = serde_json::from_slice(
             &asset(&a, "assets/ironchests/models/item/gold_chest.json").data,
         )
         .unwrap();
-        assert_eq!(item["parent"], "ironchests:block/gold_chest");
+        assert_eq!(item["elements"].as_array().unwrap().len(), 3);
         assert!(item["display"]["gui"]["rotation"].is_array());
         let bs: serde_json::Value = serde_json::from_slice(
             &asset(&a, "assets/ironchests/blockstates/copper_chest.json").data,
         )
         .unwrap();
-        assert_eq!(bs["variants"]["facing=east"]["y"], 90);
+        assert_eq!(bs["variants"]["facing=east,open=false"]["y"], 90);
+        assert_eq!(
+            bs["variants"]["facing=east,open=true"]["model"],
+            "ironchests:block/copper_chest"
+        );
+    }
+
+    #[test]
+    fn lids_json_has_every_tier() {
+        let a = assets();
+        let lids: serde_json::Value =
+            serde_json::from_slice(&asset(&a, "assets/ironchests/pumpkinslop/lids.json").data)
+                .unwrap();
+        for t in Tier::ALL {
+            let e = &lids["blocks"][t.block_id()];
+            assert_eq!(e["lid"], format!("ironchests:block/{}_lid", t.path()));
+            assert_eq!(e["pivot"], serde_json::json!([8, 10, 15]));
+            assert_eq!(e["axis"], "x");
+            assert_eq!(e["max_angle"], 90);
+        }
     }
 }

@@ -1,9 +1,9 @@
 //! Generated resource-pack assets (16×16 original art).
 //!
 //! Chest blockstates render the body only. A separate lid model (latch included)
-//! is listed in `pumpkinslop/lids.json` for the client overlay. Body and lid
-//! meet at y=10. Lid `down` and body `up` (interior) are both drawn so an open
-//! chest is solid from every angle; closed, those two faces are coplanar.
+//! is listed in `pumpkinslop/lids.json` for the client overlay. Lid `down` sits
+//! at y=10. Body interior is a well: floor at y=9 plus 1px inward rim walls up
+//! to y=10, so nothing is coplanar with the lid when closed.
 //! Textures are original PumpkinSlop pixel art in the style of Iron Chests —
 //! not copies of the GPL-3.0 Iron Chests PNGs.
 
@@ -181,7 +181,9 @@ fn textures_json(base: &str) -> String {
     )
 }
 
-fn body_element() -> String {
+/// Outer shell to y=10 (no `up` — that plane is the lid), recessed floor at
+/// y=9, and 1px inward rim walls y=9..10 so an open chest is solid.
+fn body_elements() -> String {
     format!(
         r#"{{
       "from": [1, 0, 1],
@@ -191,14 +193,49 @@ fn body_element() -> String {
         "south": {sbody},
         "east": {sbody},
         "west": {sbody},
-        "up": {inside},
         "down": {bdown}
+      }}
+    }},
+    {{
+      "from": [1, 0, 1],
+      "to": [15, 9, 15],
+      "faces": {{
+        "up": {floor}
+      }}
+    }},
+    {{
+      "from": [1, 9, 1],
+      "to": [15, 10, 2],
+      "faces": {{
+        "south": {rim}
+      }}
+    }},
+    {{
+      "from": [1, 9, 14],
+      "to": [15, 10, 15],
+      "faces": {{
+        "north": {rim}
+      }}
+    }},
+    {{
+      "from": [1, 9, 2],
+      "to": [2, 10, 14],
+      "faces": {{
+        "east": {rim}
+      }}
+    }},
+    {{
+      "from": [14, 9, 2],
+      "to": [15, 10, 14],
+      "faces": {{
+        "west": {rim}
       }}
     }}"#,
         nbody = face("#front", 1, 6, 15, 16),
         sbody = face("#side", 1, 6, 15, 16),
-        inside = face("#inside", 1, 1, 15, 15),
         bdown = face("#bottom", 1, 1, 15, 15),
+        floor = face("#inside", 1, 1, 15, 15),
+        rim = face("#inside", 1, 1, 15, 2),
     )
 }
 
@@ -279,7 +316,7 @@ fn chest_body_model(base: &str) -> String {
 }}
 "#,
         textures = textures_json(base),
-        body = body_element(),
+        body = body_elements(),
     )
 }
 
@@ -338,7 +375,7 @@ fn chest_item_model(base: &str) -> String {
 }}
 "#,
         textures = textures_json(base),
-        body = body_element(),
+        body = body_elements(),
         lid = lid_elements(),
     )
 }
@@ -403,15 +440,39 @@ mod tests {
         .unwrap();
         assert_eq!(m["parent"], "minecraft:block/block");
         let els = m["elements"].as_array().expect("elements");
-        assert_eq!(els.len(), 1, "blockstate body only");
+        assert_eq!(els.len(), 6, "shell + floor + 4 rim walls");
         assert_eq!(els[0]["from"], serde_json::json!([1, 0, 1]));
         assert_eq!(els[0]["to"], serde_json::json!([15, 10, 15]));
-        assert!(els[0]["faces"].get("up").is_some());
-        assert_eq!(els[0]["faces"]["up"]["texture"], "#inside");
-        for dir in ["north", "south", "east", "west", "up", "down"] {
+        assert!(
+            els[0]["faces"].get("up").is_none(),
+            "outer shell must not meet lid at y=10"
+        );
+        for dir in ["north", "south", "east", "west", "down"] {
             let f = &els[0]["faces"][dir];
             assert!(f.is_object(), "body {dir}");
             assert!(f.get("cullface").is_none(), "body {dir} must not cull");
+        }
+        assert_eq!(els[1]["to"], serde_json::json!([15, 9, 15]));
+        assert_eq!(els[1]["faces"]["up"]["texture"], "#inside");
+        assert!(els[1]["faces"].get("up").unwrap().get("cullface").is_none());
+        for wall in &els[2..] {
+            assert_eq!(wall["to"][1], 10, "rim reaches y=10");
+            assert!(
+                wall["faces"].get("up").is_none(),
+                "rim must not put an up face on y=10"
+            );
+            assert!(
+                wall["faces"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|f| f.get("cullface").is_none()),
+                "rim must not cull"
+            );
+        }
+        let inward = ["south", "north", "east", "west"];
+        for (wall, dir) in els[2..].iter().zip(inward) {
+            assert_eq!(wall["faces"][dir]["texture"], "#inside");
         }
         let lid: serde_json::Value = serde_json::from_slice(
             &asset(&a, "assets/ironchests/models/block/iron_chest_lid.json").data,
@@ -437,7 +498,7 @@ mod tests {
             &asset(&a, "assets/ironchests/models/item/gold_chest.json").data,
         )
         .unwrap();
-        assert_eq!(item["elements"].as_array().unwrap().len(), 3);
+        assert_eq!(item["elements"].as_array().unwrap().len(), 8);
         assert!(item["display"]["gui"]["rotation"].is_array());
         let bs: serde_json::Value = serde_json::from_slice(
             &asset(&a, "assets/ironchests/blockstates/copper_chest.json").data,

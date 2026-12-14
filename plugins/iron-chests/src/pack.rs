@@ -207,28 +207,32 @@ fn body_elements() -> String {
       "from": [1, 9, 1],
       "to": [15, 10, 2],
       "faces": {{
-        "south": {rim}
+        "south": {rim},
+        "up": {rim}
       }}
     }},
     {{
       "from": [1, 9, 14],
       "to": [15, 10, 15],
       "faces": {{
-        "north": {rim}
+        "north": {rim},
+        "up": {rim}
       }}
     }},
     {{
       "from": [1, 9, 2],
       "to": [2, 10, 14],
       "faces": {{
-        "east": {rim}
+        "east": {rim},
+        "up": {rim_ew}
       }}
     }},
     {{
       "from": [14, 9, 2],
       "to": [15, 10, 14],
       "faces": {{
-        "west": {rim}
+        "west": {rim},
+        "up": {rim_ew}
       }}
     }}"#,
         nbody = face("#front", 1, 6, 15, 16),
@@ -236,6 +240,7 @@ fn body_elements() -> String {
         bdown = face("#bottom", 1, 1, 15, 15),
         floor = face("#inside", 1, 1, 15, 15),
         rim = face("#inside", 1, 1, 15, 2),
+        rim_ew = face("#inside", 1, 1, 2, 14),
     )
 }
 
@@ -457,10 +462,10 @@ mod tests {
         assert!(els[1]["faces"].get("up").unwrap().get("cullface").is_none());
         for wall in &els[2..] {
             assert_eq!(wall["to"][1], 10, "rim reaches y=10");
-            assert!(
-                wall["faces"].get("up").is_none(),
-                "rim must not put an up face on y=10"
-            );
+            let up = &wall["faces"]["up"];
+            assert!(up.is_object(), "rim up caps the well lip");
+            assert_eq!(up["texture"], "#inside");
+            assert!(up.get("cullface").is_none());
             assert!(
                 wall["faces"]
                     .as_object()
